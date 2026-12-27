@@ -104,8 +104,31 @@ def feedback(m,arm,method,label,previous):
                 previous_version=previous,version=(row or {}).get('version'),
                 next=action,review=affects,measured_motion=f.get('executed_steps'),
                 reason=f.get('reason'),contact_authorized=False)
+    # Retain the requested pose separately from the measured surface.
+    # A miss is local to this observation. It never marks the object unreachable.
+    if (action=='revise_path_or_pose' and method=='move_to' and uid and row
+        and f.get('fresh') is True and f.get('held') is False and not f.get('jaw_change')
+        and f.get('pose_ok') is False and type(f.get('executed_steps')) is int
+        and f['executed_steps']>0 and f.get('goal_tcp') is not None and f.get('goal_quat') is not None):
+        change['missed_pose']=dict(tcp=deepcopy(f['goal_tcp']),quat=deepcopy(f['goal_quat']),
+                                   revision=m.interface._revision)
     m._decision_receipt=change
     m._write(dict(op='dependency_review',**deepcopy(change)))
+
+def repeats_miss(s,candidate):
+    """Only exclude the same open pose for this arm and tracked object."""
+    m=s._m
+    last=getattr(m,'_decision_receipt',None) or {}
+    pose=last.get('missed_pose')
+    if (not pose or candidate.get('contact') is not False or not last.get('uid')
+        or pose['revision']!=s._revision or last['step']!=m.st.step
+        or any(candidate.get(k)!=last[k] for k in ('step','arm','uid','version'))):
+        return False
+    # Match the existing path key precision. Quaternion sign is immaterial.
+    from visibility10 import _basis
+    def key(v):
+        return np.round(np.r_[v['tcp'],_basis(v['quat']).ravel()],6)
+    return np.array_equal(key(candidate),key(pose))
 
 def lateral(s,name,arm,*,camera,rc,working_tcp,normal,uid,step,version):
     """One-view measured displacement tangent to a caller's plane. Advisory only."""

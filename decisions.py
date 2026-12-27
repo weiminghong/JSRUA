@@ -199,6 +199,13 @@ def menu(s,name,arm=None,height=.08,*,remember=True):
     for side in (agent9.ARMS if arm is None else [arm]):
         diagnostics[side]={}
         found,reason=candidates(s,name,side,float(height),diagnostic=diagnostics[side])
+        if found and getattr(m,'_decision_receipt',None):
+            import policy14
+            eligible=[r for r in found if not policy14.repeats_miss(s,r)]
+            if len(eligible)!=len(found):
+                diagnostics[side]['excluded_missed_pose']=len(found)-len(eligible)
+                if not eligible:reason='last open pose missed; inspect or change the target pose'
+            found=eligible
         if reason:why[side]=reason
         rows+=found
     order={'pregrasp':0,'inspect':1,'open_stage':2}

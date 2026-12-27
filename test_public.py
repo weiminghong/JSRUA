@@ -62,12 +62,45 @@ def _scene():
 
 class PublicContract(TestCase):
     def setUp(self):
-        # The analytic hands are far outside the view. No URDF is required.
+        # The analytic hands are far outside the view. Skip visual mesh loading.
         hulls = [(np.full(3, -.01), np.full(3, .01), None, None)] * 4
         stub = patch.object(memory9, '_robot_hulls', return_value=hulls)
         stub.start()
         self.addCleanup(stub.stop)
         self.s = _scene()
+
+    def test_measured_pose_miss_is_local_to_one_goal(self):
+        import decisions
+        import feedback10
+        import policy14
+        s = self.s
+        m = s._m
+        uid = m.labels['sample']
+        version = m.mem.get(uid)['version']
+        hand = m.st.arm('right')
+        command = dict(arm='right', xyz=[.15, -.1, .8], quat=[1., 0., 0., 0.])
+        # A measured partial move leaves the hand short of the commanded pose.
+        after = SimpleNamespace(eef_pos=[.15, -.15, .8], tcp_pos=[.27, -.15, .8],
+                                tcp_quat=command['quat'], gripper=1.)
+        f = feedback10.measure(hand, after, 'move_to', command, True,
+                               executed_steps=4, held=False)
+        self.assertFalse(f['pose_ok'])
+        m._feedback = dict(f, step=m.st.step)
+        first = dict(kind='inspect', origin='inspect', step=m.st.step, name='sample',
+                     arm='right', uid=uid, version=version, proxy='feasible',
+                     tcp=[.27, -.1, .8], quat=[-1., 0., 0., 0.], contact=False)
+        other = dict(first, tcp=[.27, -.2, .8])
+        with patch.object(decisions, 'candidates', return_value=([first, other], None)):
+            def choices():
+                return decisions.menu(s, 'sample', 'right', remember=False)['options']
+            self.assertEqual(choices(), [first, other])
+            policy14.feedback(m, 'right', 'move_to', None, None)
+            self.assertEqual(choices(), [first, other])
+            policy14.feedback(m, 'right', 'move_to', 'sample', version)
+            self.assertEqual(choices(), [other])
+            self.assertFalse(m._decision_receipt['contact_authorized'])
+            s._revision += 1
+            self.assertEqual(choices(), [first, other])
 
     def test_refocus_then_refuse_stale_decision(self):
         s = self.s
