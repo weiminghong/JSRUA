@@ -333,7 +333,10 @@ def update(s):
                 if not peer_conflict(c._m,name,arm) and workflow.ready(c,arm,name):
                     report.update(recovery='verify current approach; use s.approach(arm,name) before a separate close',arm=arm)
     if proposal.get('kind')=='reanchor':
-        report['recovery']='Use s.decide(name,arm) then s.advance(d,allow_look=True) to check a new site on this object before motion'
+        # A site edit has no executable motion row. Bind it to a new
+        # preview so a saved suggestion cannot supply stale coordinates.
+        report['api']="d=s.decide(name, height=height); s.reanchor(name, **d['proposal']['measurement']) if d['proposal']['kind']=='reanchor' else None"
+        report['recovery']='Check the replacement in RGB. A successful edit changes the site only. Decide again before motion.'
     m._write(dict(op='decision_feedback',step=m.st.step,name=name,
                   evidence=report['evidence'],proposal=report.get('proposal'),outcome=report.get('outcome'),options=deepcopy(chosen),blocked=bundle['blocked'],recovery=deepcopy(bundle['recovery']),checks=bundle['checks'],arrival=report.get('arrival')))
     return report

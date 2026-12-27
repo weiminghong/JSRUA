@@ -64,6 +64,22 @@ This example stops before motion. Inspect the proposal and current evidence
 before calling `s.advance`. Re-query after an edit or move. See `authored.GUIDE`
 for the control sequence and stop conditions.
 
+If the original pixel loses support, check the proposed replacement in RGB.
+Refresh the proposal before editing the site. The edit does not move the arm.
+
+```python
+def refresh_site(s, name, height):
+    proposal = s.decide(name, height=height)["proposal"]
+    if proposal["kind"] == "reanchor":
+        return s.reanchor(name, **proposal["measurement"])
+    return None
+```
+
+After a measured open-hand move misses its target pose, the next menu
+excludes that pose for the same arm, object, version and observation.
+A change of scene revision expires the exclusion. Other candidates still
+undergo the usual visibility, contact and path checks.
+
 This repository contains the scene layer and synthetic checks. The external
 Program host, model access, launch infrastructure, private replay records
 and benchmark assets are excluded. Geometry proxies cannot certify physical

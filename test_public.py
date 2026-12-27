@@ -102,6 +102,33 @@ class PublicContract(TestCase):
             s._revision += 1
             self.assertEqual(choices(), [first, other])
 
+    def test_reanchor_feedback_has_an_executable_edit_without_motion(self):
+        import decisions
+        s = self.s
+        m = s._m
+        m._program = 1
+        m.frames['right_wrist'][0][48, 28] = [-.004, 0., .66]
+        m.st.step += 1
+        m.mem.observe(m.st, m.frames)
+        m._measurement_step = m.st.step
+        report = decisions.update(s)
+        self.assertEqual(report['proposal']['kind'], 'reanchor')
+        self.assertIn('s.reanchor(', report['api'])
+        self.assertNotIn('s.execute(', report['api'])
+        self.assertIsNone(s.where('sample')['xyz'])
+        before = s._revision
+        m._program += 1
+        name = report['name']
+        d = s.decide(name, height=report['height'])
+        self.assertEqual(d['proposal']['kind'], 'reanchor')
+        result = s.reanchor(name, **d['proposal']['measurement'])
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['uid'], report['proposal']['measurement']['uid'])
+        self.assertFalse(result['contact_authorized'])
+        self.assertEqual(s._revision, before + 1)
+        self.assertIsNotNone(s.where(name)['xyz'])
+        self.assertEqual(m.st.step, 1)
+
     def test_refocus_then_refuse_stale_decision(self):
         s = self.s
         initial = s.surface('sample')
