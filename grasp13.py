@@ -158,6 +158,9 @@ def stages(m,name,arm,height=.08,*,raised=False,stats=None):
     sigma=decision10._contact_radius(m,name,q)
     part=decision10._selected_part(m,name)
     survey=m.mem.survey_samples(uid,m.frames,m.st.step)
+    if not part:
+        import surfaces
+        survey=surfaces.inspection_points(m,uid,survey)
     stereo=m.mem.surface(uid,m.frames,m.st.step)
     lanes=list(_sections(survey,anchor,sigma,pad,gap,part))
     stats.update(survey=len(survey),stereo=len(stereo),sections=len(lanes))

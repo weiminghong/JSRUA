@@ -129,6 +129,47 @@ class PublicContract(TestCase):
         self.assertIsNotNone(s.where(name)['xyz'])
         self.assertEqual(m.st.step, 1)
 
+    def test_program_rechecks_a_lost_site_and_rejects_a_changed_offer(self):
+        from copy import deepcopy
+        s = self.s
+        m = s._m
+        m._program = 1
+        p = s.program()
+        p.prepare('stage', p.use('sample'), 'right')
+        uid = s.compile(p)['components']['sample']['uid']
+        m.frames['right_wrist'][0][48, 28] = [-.004, 0., .66]
+        m.st.step += 1
+        m.mem.observe(m.st, m.frames)
+        m._measurement_step = m.st.step
+        a = s.propose('stage')
+        self.assertEqual(a['next'], 'reanchor')
+        changed = deepcopy(a)
+        changed['plan']['proposal']['measurement']['rc'][0] += 1
+        self.assertEqual(s.perform(changed, allow_look=True)['next'], 'review')
+        self.assertIsNone(s.where('sample')['xyz'])
+        a = s.propose('stage')
+        result = s.perform(a, allow_look=True)
+        self.assertEqual(result['primitive_requests'], 0)
+        self.assertTrue(result['edit']['ok'])
+        self.assertFalse(result['contact_authorized'])
+        self.assertEqual(result['recipe']['status'], 'preview')
+        self.assertEqual(s.components()['components']['sample']['uid'], uid)
+        self.assertEqual(s.perform(a, allow_look=True)['next'], 'review')
+        self.assertEqual(m.st.step, 1)
+
+    def test_program_invalid_depth_preserves_prior_graph(self):
+        s = self.s
+        p = s.program()
+        p.use('sample')
+        old = s.compile(p)
+        p = s.program()
+        p.object('new', views={'head': [3, 3], 'right_wrist': [80, 80]})
+        failed = s.compile(p)
+        self.assertFalse(failed['ready'])
+        self.assertEqual(s.components()['generation'], old['generation'])
+        self.assertNotIn('new', s._live)
+        self.assertNotIn('new', s._m.labels)
+
     def test_refocus_then_refuse_stale_decision(self):
         s = self.s
         initial = s.surface('sample')

@@ -5,6 +5,40 @@ A single model-authored `run(robo)` program can register objects, inspect
 RGB-D observations, and choose robot actions. The integration targets Astra
 with no VLA and no training. JavaScript is not in the execution path.
 
+## Write a scene program
+
+In `run(robo)`, use Python to construct a [scene program](SCENE_PROGRAM.md).
+The example below takes two pixels selected from the current head image.
+It returns a preview without moving. The reference is a measured site.
+Its height provides no guarantee of obstacle clearance.
+
+```python
+def preview(robo, item_pixel, reference_pixel, arm):
+    s = robo.scene
+    p = s.program()
+    item = p.object("item", views={"head": item_pixel})
+    ref = p.object("reference", views={"head": reference_pixel}, role="goal")
+    p.relate("higher", "above", item, ref)
+    p.prepare("stage", item, arm, above=ref, height=.08)
+    graph = s.compile(p)
+    if not graph["ready"]:
+        return graph
+    return graph, s.propose("stage")
+```
+
+Use `p.part(name, parent, views=...)` for real parts. Use `p.use(name)` to
+include a live binding in a new program without resubmitting stale pixels.
+For a conditional action, pass `requires=["higher"]` to `p.prepare`. A false
+or unknown condition prevents a motion preview. A preview may still offer
+a same-object site edit. A measured reference above the target increases
+the requested preparation height by the difference in z.
+
+Inspect the offer before calling `s.perform(offer, allow_look=True)`. This
+can request one noncontact primitive or make a site edit. Read
+`s.components()` to inspect observed sites, hypothesized solids, conditions,
+recipe versions and recomputed nodes. Re-propose after any change.
+Run `python -B -m unittest test_scene_program` for asset-free graph tests.
+
 ## What changes after an observation?
 
 Suppose a wrist view loses the originally selected pixel. The object can

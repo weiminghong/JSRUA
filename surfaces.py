@@ -109,6 +109,7 @@ def _representative(m,uid,frames,cloud,center):
 
 
 def _survey(m,uid,t,entry,frames):
+    entry.pop('inspection_points',None)
     r=t.row
     step=m.st.step
     out=_empty(uid,step,r,'no_current_surface')
@@ -144,6 +145,8 @@ def _survey(m,uid,t,entry,frames):
         out['missing'][0]='ambiguous_ownership'
         return out
     cloud=x,c,pairs,u=x[keep],c[keep],pairs[keep],u[keep]
+    if entry['extra']:
+        entry['inspection_points']=x.copy()
     center=np.median(x,axis=0)
     _,values,axes=np.linalg.svd(x-x.mean(0),full_matrices=False)
     normal=axes[-1]
@@ -205,6 +208,18 @@ def describe(m,name):
     if not t or not _valid(m) or t.row.get('step')!=m.st.step:
         return _empty(uid,m.st.step,{} if not t else t.row,'unknown_or_expired')
     return deepcopy(_sync_one(m,uid)['summary'])
+
+
+def inspection_points(m,uid,base):
+    """Current, uncontested supplemental geometry for open viewpoint search only."""
+    if (not len(base) or not _valid(m) or getattr(m,'_measurement_step',m.st.step)!=m.st.step
+            or not getattr(m,'_surfaces',{}).get(uid,{}).get('extra')):
+        return base
+    entry=_sync_one(m,uid)
+    pts=entry.get('inspection_points')
+    if pts is None or entry['summary']['support']!='supported':
+        return base
+    return np.unique(np.vstack((base,pts)),axis=0)
 
 def _bridge(a,b,frames,unit):
     """A continuous measured strip joins two different sites in at least one view.

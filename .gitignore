@@ -1,6 +1,9 @@
 /*
 !/.gitignore
 !/README.md
+!/SCENE_PROGRAM.md
+!/scene_program.py
+!/test_scene_program.py
 !/requirements.txt
 !/THIRD_PARTY.md
 !/provenance/

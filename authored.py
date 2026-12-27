@@ -14,6 +14,21 @@ from binding7.evidence import _view
 GUIDE = """
 In run(robo) author the scene and control together. Use current RGB, world_map
 and measured robot poses. s=robo.scene persists. Pixels are [row,col], world metres.
+Write a scene program first. Use Python functions/loops and your own measured pixels:
+    p=s.program()
+    obj=p.object('item',views={'head':rc})
+    part=p.part('tip',obj,views={'head':tip_rc})  # only for a real part
+    ref=p.object('ref',views={'head':ref_rc},role='goal')
+    p.relate('higher','above',part,ref)
+    p.prepare('stage',part,arm,above=ref,height=.08)
+    print(s.compile(p))
+Only declare relevant components. p.use(name) reuses a binding in a replacement
+program. Relations: near (margin in m), above (z), inside (site in hypothetical
+solid). Optional requires=['higher'] gates a preparation. above=ref raises
+clearance by positive ref minus target z. Inspect s.components() after feedback.
+On successful compile, inspect a=s.propose('stage'). If appropriate and 'plan'
+in a, use s.perform(a,allow_look=True) for one checked open motion or site edit.
+Re-propose after any change. Never treat a volume test as proof of task success.
 Keep one stable name per object. Locate a feature with s.observe(name,rc,camera=cam).
 Another visible patch on this object may be added separately using s.observe again.
 For the SAME physical point in multiple cameras use s.add(name,views={cam:rc,...})
@@ -163,6 +178,29 @@ class Scene:
         self._revision=0
         self._invalid=set()
         self._unresolved=set()
+        self._graph=None
+        self._recipe_offer=None
+
+    def program(self):
+        from scene_program import Program
+        return Program(self._m.st.step, self._revision)
+
+    def compile(self, program):
+        from scene_program import install
+        return install(self, program)
+
+    def components(self):
+        if self._graph is None:
+            raise ValueError('compile a scene program first')
+        return self._graph.refresh(self)
+
+    def propose(self, action):
+        from scene_program import propose
+        return propose(self, action)
+
+    def perform(self, offer, *, allow_look=False, steps=25):
+        from scene_program import perform
+        return perform(self, offer, allow_look, steps)
 
     def _stale(self,name):
         # A child cannot keep an expired parent's permissions.
@@ -984,6 +1022,11 @@ def toolkit(original,log):
                     info['status'][name]=dict(state=p.get('state',p['status']),kind=p.get('xyz_kind','unknown'),version=p.get('version'))
                     if p.get('inspect'):info.setdefault('inspect',{})[name]=p['inspect']
             info.update(feedback(m))
+            if m.interface._graph is not None:
+                graph=m.interface.components()
+                info['program']=dict(generation=graph['generation'],recomputed=graph['recomputed'],
+                    actions={k:v['status'] for k,v in graph['actions'].items()})
+                m._write(dict(op='program_review',step=m.st.step,**deepcopy(info['program'])))
             import decisions
             decision=decisions.update(m.interface)
             if decision:info['decision']=decision
