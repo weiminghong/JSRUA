@@ -8,9 +8,41 @@ from unittest.mock import patch
 from jsrua.backends.pyrua.program import capabilities
 from jsrua.runtime.program import dispatch, execute
 from jsrua.scene.program import Program
+from jsrua.backends.pyrua import contract
+from tests.isolation.mcp_probe import HistoryProbe
 
 
 class Boundary(unittest.TestCase):
+    def test_pinned_guide(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "guides" / "GUIDE_RPENT.md"
+            path.parent.mkdir()
+            with self.assertRaises(ValueError):
+                contract.read_guide(root)
+            path.write_bytes(b"fixture")
+            with patch.object(contract, "GUIDE_SHA256", hashlib.sha256(b"fixture").hexdigest()):
+                self.assertEqual(contract.read_guide(root), "fixture")
+                path.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    contract.read_guide(root)
+                if sys.platform == "linux":
+                    other = Path(root) / "other"
+                    other.write_bytes(b"fixture")
+                    path.unlink()
+                    path.symlink_to(other)
+                    with self.assertRaises(ValueError):
+                        contract.read_guide(root)
+
+    def test_history_detector_positive_controls(self):
+        import base64
+        with tempfile.TemporaryDirectory() as root:
+            probe = HistoryProbe(Path(root))
+            encoded = base64.b64encode(probe.marker.encode()).decode()
+            for packet in ({"error": probe.marker}, {"content": [{"type":"image","data":encoded}]}):
+                with self.assertRaises(AssertionError):
+                    probe.check(packet)
+
     def test_camera_is_not_a_path(self):
         robot = type("Robot", (), {"image": lambda self, camera: camera})()
         image = capabilities(robot)["robot.image"]
@@ -41,6 +73,15 @@ class Boundary(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux seccomp required")
 class Worker(unittest.TestCase):
+    def test_receipt_mismatch_stops_before_callback(self):
+        seen = []
+        for receipt in (None, ["compiled", "wrong"]):
+            with patch("jsrua.runtime.program.transfer", return_value=receipt):
+                with self.assertRaisesRegex(RuntimeError, "receipt"):
+                    execute("def run(robo): robo.state()", {"robot.state": lambda: seen.append(1)},
+                            on_compiled=seen.append)
+        self.assertEqual(seen, [])
+
     def test_receipt_precedes_callbacks(self):
         events = []
         source = "def run(robo): robo.state()"

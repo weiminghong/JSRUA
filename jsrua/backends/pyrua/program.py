@@ -4,6 +4,7 @@ from functools import partial
 import math
 
 from jsrua.runtime.program import execute
+from .contract import INLINE, read_guide
 
 
 ROBOT = ("state world_map depth image show sample_world_xyz move_to rotate_wrist "
@@ -85,6 +86,16 @@ def capabilities(robo):
 def isolated(original):
     """Wrap the native Program class *before* installing the scene toolkit."""
     class Isolated(original):
+        def get_tools_spec(self):
+            tools = super().get_tools_spec()
+            program, = [tool for tool in tools if tool["name"] == "run_program"]
+            program["description"] = INLINE
+            program["input_schema"] = {
+                "type": "object", "required": ["code"], "additionalProperties": False,
+                "properties": {"code": {"type": "string", "minLength": 1}},
+            }
+            return tools
+
         def _run_program(self, args):
             from pyrualean.arms import ArmResult
             from pyrualean.sandbox import audit_source, blocked_names
@@ -108,7 +119,9 @@ def isolated(original):
                     if raw != self._program_evidence["audited"]:
                         raise ValueError("source changed")
                     self._program_evidence["compiled"] = raw
-                extra["stdout"] = execute(source, capabilities(self.robo),
+                callbacks = capabilities(self.robo)
+                callbacks["robot.guide"] = partial(read_guide, self.workspace)
+                extra["stdout"] = execute(source, callbacks,
                                           min(self.program_timeout_s or 30, 120),
                                           on_compiled=compiled)
                 extra["status"] = "completed"

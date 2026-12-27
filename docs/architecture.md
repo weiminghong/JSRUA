@@ -71,6 +71,21 @@ needed for the current run should be supplied. Replay storage, model transport
 and the integrity of host callbacks are outside the worker boundary. This
 is an offline-tested implementation, not a security certification.
 
+Both RoboTwin arms use the same inline Program contract. Apply
+`inline_prompt` from `jsrua.backends.pyrua.contract` to the upstream prompt
+before adding any scene instructions. The host must supply the pinned
+RPent guide under the episode workspace. `robo.guide()` returns its verified
+UTF-8 text on demand. The worker never receives a filesystem handle. No
+guide path or file name can be selected by the policy. Only `code` is
+accepted by `run_program`. This differs from the original file-based API.
+
+The private loopback MCP fixture uses `tests/isolation/mcp_probe.py` to
+place a fresh random marker outside the episode, check the prompt, tool
+results and image bytes, and exercise denied paths and a linked file.
+It also simulates an unavailable worker and checks that no action occurs.
+These probes use a stationary test backend and never run in live episodes.
+Passing the probes covers these specific channels, not all possible leaks.
+
 Run `python -B -m unittest discover -s tests -t .` from the repository root
 with the external dependencies in THIRD_PARTY.md. The tests use no model or
 live robot. Linux-only isolation tests must run on Linux before deployment.
