@@ -2,8 +2,7 @@
 import hashlib, time, itertools
 import numpy as np
 from .kin4 import sample
-from .register4 import Registry, GUIDE
-from .updated_v3 import toolkit as observed_toolkit
+from .register4 import Registry
 GRID=np.array(list(itertools.product((-0.5,0.,0.5),repeat=3)))
 ARMS=('left','right')
 def fingerprint(p):
@@ -261,28 +260,3 @@ class Pipeline:
             match=not len(actual) or (checked is not None and np.array_equal(actual,checked[:len(actual)]))
             self.scene._write(dict(op='plan_out',step=old.step,trace=c,executed=len(actual),
                 sent_sha=fingerprint(actual),prefix_ok=match,elapsed_s=time.monotonic()-t))
-
-def toolkit(original,log,*,audit=True,interrupt=False):
-    if not audit or interrupt:raise ValueError('invalid evaluation mode')
-    Parent=observed_toolkit(original,log,audit=True,interrupt=False)
-    active=[]
-    class Executable(Parent):
-        def __init__(self,*a,**kw):
-            super().__init__(*a,**kw)
-            self.pipeline=Pipeline(self._scene)
-            active.append(self.pipeline)
-        @staticmethod
-        def initial_prompt(images):
-            initial=Parent.initial_prompt(images)
-            active[0].latest=active[0].robot._last_state
-            return initial+GUIDE+"""
-Native motion checks the planned joint sweep and the actual downsampled path against registered geometry.
-Automatic patches can be incomplete. Inspect scene.last_plan(arm) after failure. A scene rejection executes no steps.
-If a scene rejection occurs the remaining motions in this program stop unless you used scene.replan.\nAlways check planned/reached or stop_reason before subsequent moves. Stop a failed chain, correct evidence or
-use a different waypoint. For one explicit fallback in the same program:
-    def try_move(arm, xyz, other):
-        return scene.replan(arm, attempt=lambda: robo.move_to(arm,xyz),
-                            revise=lambda report: robo.move_to(arm,other))
-Supply only alternatives you independently consider appropriate. Never assume a grasp or placement succeeded.
-"""
-    return Executable

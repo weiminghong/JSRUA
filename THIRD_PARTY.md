@@ -3,11 +3,11 @@
 - WorldRUA, revision `d22db312b518f69ca1be5a09ffdde1f2ad89faa3`.
   Set `JSRUA_WORLDRUA` to the checkout containing `rsr/`. The integration
   imports motion judging, policy and perception features. The front-layer
-  logic in `grasp10.py` adapts WorldRUA grasp logic for local observations.
+  logic in `jsrua/planning/front_layer.py` adapts WorldRUA grasp logic for local observations.
   See [license](provenance/WorldRUA-LICENSE) and [notice](provenance/WorldRUA-NOTICE).
   Those files describe the upstream project and its distribution.
 - HERON-WorldRUA, revision `99e5953`, informed the approach search,
-  motion checks and execution design. See `alternatives.py` and
+  motion checks and execution design. See `jsrua/planning/alternatives.py` and
   `binding7/motion4.py`.
 - RoboTwin Aloha-AgileX calibration and robot geometry are external.
   Set `JSRUA_ALOHA` to the embodiment directory containing `config.yml`,

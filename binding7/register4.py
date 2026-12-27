@@ -4,18 +4,6 @@ import numpy as np
 from .evidence import _view, _ray
 from .shared_v3 import geometry, rot
 
-GUIDE = """
-Optional scene annotations in run(robo), no robot commands:
-scene.add(name,[row,col],camera='head',obstacle=False) names a measured
-surface in the CURRENT image. Set obstacle=True only for an actual keep-out
-surface. scene.touch(arm,name) marks an intended contact for this arm at
-this step. scene.hold(arm,name) asks to track an intended grasp. It cannot
-assert attachment. Check the returned status. Refresh names and contact
-after motion. scene.drop(name) forgets a label. scene.release(arm) only
-forgets tracking. Use robo.release(arm) for a physical opening. Surface boxes
-are partial scene evidence, not whole objects, safe paths or contact proofs.
-"""
-
 ARMS = ("left","right")
 CAMS = ("head","left_wrist","right_wrist")
 ERRORS = (KeyError,IndexError,TypeError,ValueError,OSError,RuntimeError,
