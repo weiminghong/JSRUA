@@ -1,10 +1,9 @@
 """Offline graph invariants. No assets, network, simulator or model."""
 from types import SimpleNamespace
 from unittest import TestCase
-from copy import deepcopy
 import json
 
-from scene_program import Program, Graph, propose, install
+from scene_program import Program, propose, install
 
 
 class SceneStub:
@@ -99,6 +98,18 @@ class Dependencies(TestCase):
         self.assertEqual(now['actions']['pick']['requires'], ['close'])
         self.assertEqual(now['actions']['pick']['height'], .08)
         self.assertFalse(now['actions']['pick']['contact_authorized'])
+
+    def test_program_feedback_retains_in_call_changes(self):
+        s = self.s
+        graph = s._graph
+        graph.pending.clear()
+        s.points['ref'] = None
+        s.components()
+        feedback = graph.feedback(s)
+        self.assertEqual(feedback['recomputed'], ['close','pick'])
+        self.assertEqual(feedback['actions']['pick']['status'], 'missing_evidence')
+        self.assertEqual(feedback['actions']['independent']['status'], 'preview')
+        self.assertFalse(s.previews)
 
     def test_invalid_declarations_never_replace_program(self):
         s = self.s

@@ -68,6 +68,9 @@ class Program:
     def validate(self, live):
         if not self.nodes:
             raise ValueError('empty scene')
+        for spec in self.nodes.values():
+            if spec is not None and spec['role'] == 'part' and not spec.get('parent'):
+                raise ValueError('declare a part with its parent')
         for name, spec in self.nodes.items():
             if spec is None and name not in live:
                 raise ValueError('unknown binding: ' + name)
@@ -139,10 +142,14 @@ def _component(s, name, uid):
     point = loc.get('xyz') if loc.get('xyz_kind') == 'surface_estimate' else None
     solid = loc.get('geometry_hypothesis')
     return dict(uid=uid, bound=bound, parent=spec.get('parent'), role=spec.get('role'),
+                shape=spec.get('shape'), current_measurement=bool(fresh),
+                captured_step=spec.get('step'), pixels=deepcopy(spec.get('views', {})),
                 state=track.get('state') if bound else 'unbound',
                 version=track.get('version'), site_m=point,
                 samples=survey.get('samples', 0), support=survey.get('support', 'unknown'),
                 observed_views=survey.get('views', []), paired=survey.get('point_paired', False),
+                surface_estimate={k:survey[k] for k in ('center_m','span_m','normal','axis')
+                                  if survey.get(k) is not None},
                 site_source='rgbd' if point is not None else 'unknown',
                 carried_estimate=survey.get('carried'),
                 solid_hypothesis=({k: solid[k] for k in ('shape','position','size','rotation')}
@@ -182,6 +189,7 @@ class Graph:
         self.keys = {}
         self.values = {}
         self.versions = {}
+        self.pending = set()
 
     def _derive(self, name, inputs, calculate, changed):
         if self.keys.get(name) != inputs:
@@ -189,6 +197,7 @@ class Graph:
             self.keys[name] = deepcopy(inputs)
             self.versions[name] = self.versions.get(name, 0) + 1
             changed.append(name)
+            self.pending.add(name)
         return self.values[name]
 
     def refresh(self, s):
@@ -199,7 +208,9 @@ class Graph:
             parent = node['parent']
             while parent:
                 if not nodes[parent]['bound']:
-                    node.update(bound=False, site_m=None, site_source='unknown',
+                    node.update(bound=False, site_m=None, site_source='unknown', samples=0,
+                                current_measurement=False, carried_estimate=None,
+                                surface_estimate={}, observed_views=[], state='unbound',
                                 solid_hypothesis=None, support='unknown', paired=False)
                 parent = nodes[parent]['parent']
         for name, r in self.relations.items():
@@ -211,15 +222,20 @@ class Graph:
             t = nodes[target]
             z = nodes[ref]['site_m'] if ref else None
             gates = {k: relations[k]['value'] for k in recipe['requires']}
-            inputs = (t['bound'], t['state'], t['site_m'], t['support'], t['paired'],
+            inputs = (t['bound'], t['state'], t['current_measurement'], t['site_m'],
+                      t['support'], t['paired'], t['surface_estimate'],
                       z[2] if z is not None else None, gates)
             def evaluate():
                 h = recipe['height']
                 if not t['bound']:
                     status = 'identity_review'
+                elif not t['current_measurement']:
+                    status = 'missing_evidence'
+                elif t['state'] in ('held','pending','released'):
+                    status = 'attachment_review'
                 elif t['site_m'] is None:
                     status = 'site_review'
-                elif ref and z is None or any(v is None for v in gates.values()):
+                elif (ref and z is None) or any(v is None for v in gates.values()):
                     status = 'missing_evidence'
                 elif not all(gates.values()):
                     status = 'condition_false'
@@ -233,6 +249,15 @@ class Graph:
         return deepcopy(dict(generation=self.generation, revision=s._revision, step=s._m.st.step,
                              components=nodes, relations=relations, actions=actions,
                              recomputed=changed, versions=self.versions))
+
+    def feedback(self, s):
+        """Summarize changes since the last Program boundary, including in-call edits."""
+        graph = self.refresh(s)
+        return dict(generation=self.generation, recomputed=sorted(self.pending),
+                    actions={k:dict(target=v['target'], arm=v['arm'], status=v['status'],
+                                    height=v['clearance_m'], conditions=v['conditions'])
+                             for k,v in graph['actions'].items()},
+                    api='s.propose(action_name)' if self.actions else 's.components()')
 
 
 def propose(s, name):

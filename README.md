@@ -38,6 +38,9 @@ can request one noncontact primitive or make a site edit. Read
 `s.components()` to inspect observed sites, hypothesized solids, conditions,
 recipe versions and recomputed nodes. Re-propose after any change.
 Run `python -B -m unittest test_scene_program` for asset-free graph tests.
+With the external calibration, WorldRUA and Blender installed, run
+`python -B -m unittest test_scene_blender` to compile a synthetic scene
+through the real depth worker.
 
 ## What changes after an observation?
 

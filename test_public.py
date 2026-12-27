@@ -32,7 +32,7 @@ def _view(offset):
     return xyz, rgb, k, e
 
 
-def _scene():
+def _scene(*, empty=False):
     env = SimpleNamespace(plan_arm_path=_forbidden, step=_forbidden)
     primitives = SimpleNamespace(env=env, apply_qpos_updates=_forbidden, set_gripper=_forbidden)
     backend = SimpleNamespace(toolkit=SimpleNamespace(_primitives=primitives))
@@ -45,6 +45,11 @@ def _scene():
     m.st = SimpleNamespace(arm=hands.get, step=0, terminated=False, truncated=False)
     m.frames = {'head': _view(0.), 'right_wrist': _view(.04)}
     s = m.interface = authored.Scene(m)
+    if empty:
+        m.mem.observe(m.st, m.frames)
+        m._program = 1
+        m._fresh = False
+        return s
     patch_points = m.frames['head'][0][36:61:2, 36:61:2]
     v = np.arange(13*13).reshape((13, 13))[:-1, :-1].ravel()
     faces = np.vstack((np.column_stack((v, v+1, v+13)), np.column_stack((v+1, v+14, v+13))))

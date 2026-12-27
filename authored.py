@@ -1022,13 +1022,14 @@ def toolkit(original,log):
                     info['status'][name]=dict(state=p.get('state',p['status']),kind=p.get('xyz_kind','unknown'),version=p.get('version'))
                     if p.get('inspect'):info.setdefault('inspect',{})[name]=p['inspect']
             info.update(feedback(m))
-            if m.interface._graph is not None:
-                graph=m.interface.components()
-                info['program']=dict(generation=graph['generation'],recomputed=graph['recomputed'],
-                    actions={k:v['status'] for k,v in graph['actions'].items()})
+            graph=m.interface._graph
+            if graph is not None:
+                info['program']=graph.feedback(m.interface)
                 m._write(dict(op='program_review',step=m.st.step,**deepcopy(info['program'])))
             import decisions
-            decision=decisions.update(m.interface)
+            # A generic menu can recommend a different arm or a conditionally
+            # blocked action. Prefer the authored recipes when they exist.
+            decision=None if graph and graph.actions else decisions.update(m.interface)
             if decision:info['decision']=decision
             mode='none'
             for short in (False,True):
@@ -1038,6 +1039,8 @@ def toolkit(original,log):
                     out.result=payload
                     mode='checkpoint' if short else 'scene_update'
                     break
+            if graph and mode!='none':
+                graph.pending.clear()
             if mode=='none' and decision:
                 # Preserve native text and images when the response is full.
                 # Fit an explicit hint only if it does not truncate native output.
