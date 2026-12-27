@@ -1,0 +1,120 @@
+"""Portable, synthetic RGB-D decision-API smoke tests.
+
+Run python -m unittest test_public. Requires external calibration and WorldRUA at import. No backend, renderer, network
+or recorded episodes. Only the hardware boundary and visual robot hulls are
+stubbed. This suite does not evaluate physical success or collision safety.
+"""
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+import numpy as np
+
+import authored
+import memory9
+
+
+def _forbidden(*args, **kwargs):
+    raise AssertionError('the fixture cannot move')
+
+
+def _view(offset):
+    # Rectified pinholes observing a fronto-parallel coloured patch.
+    k = np.array([[300., 0., 48.], [0., 300., 48.], [0., 0., 1.]])
+    e = np.column_stack([np.eye(3), [-offset, 0., 0.]])
+    r, c = np.indices((97, 97))
+    depth = .6
+    xyz = depth * (np.stack((c, r, np.ones_like(r)), axis=2) @ np.linalg.inv(k).T)
+    xyz[:, :, 0] += offset
+    inside = np.max(np.abs(xyz[:, :, :2]), axis=2) <= .02401
+    rgb = np.full(xyz.shape, 210, dtype=np.uint8)
+    rgb[inside] = (32, 116, 192)
+    return xyz, rgb, k, e
+
+
+def _scene():
+    env = SimpleNamespace(plan_arm_path=_forbidden, step=_forbidden)
+    primitives = SimpleNamespace(env=env, apply_qpos_updates=_forbidden, set_gripper=_forbidden)
+    backend = SimpleNamespace(toolkit=SimpleNamespace(_primitives=primitives))
+    robot = SimpleNamespace(_backend=backend, _stateful=_forbidden, move_to=_forbidden)
+    m = authored.MeasuredStore(robot, '.')
+    m._write = lambda event: None
+    hands = {side: SimpleNamespace(gripper=1., tcp_pos=[x, -.3, .92],
+                                  tcp_quat=[1., 0., 0., 0.], eef_pos=[x-.12, -.3, .92])
+             for side, x in [('left', -.3), ('right', .3)]}
+    m.st = SimpleNamespace(arm=hands.get, step=0, terminated=False, truncated=False)
+    m.frames = {'head': _view(0.), 'right_wrist': _view(.04)}
+    s = m.interface = authored.Scene(m)
+    patch_points = m.frames['head'][0][36:61:2, 36:61:2]
+    v = np.arange(13*13).reshape((13, 13))[:-1, :-1].ravel()
+    faces = np.vstack((np.column_stack((v, v+1, v+13)), np.column_stack((v+1, v+14, v+13))))
+    obj = dict(camera='head', rc=[48, 48], status='corroborated', scale=.002,
+               views=list(m.frames), color=[32, 116, 192], sigma=.006,
+               center=[0., 0., .6], anchor=[0., 0., .6], size=[.048, .048, .002],
+               mesh=dict(vertices=patch_points.reshape(-1, 3).tolist(), faces=faces.tolist()))
+    uid, = m.mem.observe(m.st, m.frames, [obj])
+    m.mem.bind('sample', uid)
+    m.labels['sample'] = uid
+    m.intent['sample'] = dict(role='object', arm=None, parent=None)
+    s._live['sample'] = dict(shape='surface', role='object', parent=None, step=0)
+    return s
+
+
+class PublicContract(TestCase):
+    def setUp(self):
+        # The analytic hands are far outside the view. No URDF is required.
+        hulls = [(np.full(3, -.01), np.full(3, .01), None, None)] * 4
+        stub = patch.object(memory9, '_robot_hulls', return_value=hulls)
+        stub.start()
+        self.addCleanup(stub.stop)
+        self.s = _scene()
+
+    def test_refocus_then_refuse_stale_decision(self):
+        s = self.s
+        initial = s.surface('sample')
+        self.assertTrue(initial['point_paired'])
+        # An edge occludes just the projected anchor in camera two.
+        m = s._m
+        m.frames['right_wrist'][0][48, 28] = [-.004, 0., .66]
+        m.st.step += 1
+        m.mem.observe(m.st, m.frames)
+        m._measurement_step = m.st.step
+        current = s.surface('sample')
+        self.assertEqual(current['step'], 1)
+        self.assertEqual(current['uid'], initial['uid'])
+        self.assertEqual(current['support'], 'supported')
+        self.assertIsNone(s.where('sample')['xyz'])
+        d = s.decide('sample', 'right')
+        self.assertEqual(d['proposal']['kind'], 'reanchor')
+        accepted = s.advance(d, allow_look=True)
+        self.assertTrue(accepted['edit']['ok'])
+        self.assertEqual(accepted['primitive_requests'], 0)
+        self.assertFalse(accepted['contact_authorized'])
+        self.assertIsNotNone(s.where('sample')['xyz'])
+        stale = s.advance(d, allow_look=True)
+        self.assertEqual((stale['next'], stale['primitive_requests']), ('review', 0))
+
+    def test_expired_measurement(self):
+        s = self.s
+        s._m._measurement_step = None
+        self.assertFalse(s.surface('sample')['current_measurement'])
+        plan = s.decide('sample', 'right')
+        stale = s.advance(plan, allow_look=True)
+        self.assertEqual(stale['primitive_requests'], 0)
+        self.assertFalse(stale['completed'])
+        s._m.st.terminated = True
+        self.assertEqual(s.advance(plan)['next'], 'stop')
+
+    def test_tangent_estimate_cannot_change_depth_or_authorize_contact(self):
+        s = self.s
+        data = s.surface('sample')
+        args = dict(camera='right_wrist', rc=data['surface_rc']['right_wrist'],
+                    uid=data['uid'], step=data['step'], version=data['version'],
+                    working_tcp=[.01, .01, .8], normal=[0., 0., 1.])
+        estimate = s.lateral('sample', 'right', **args)
+        self.assertEqual(estimate['status'], 'estimate')
+        self.assertAlmostEqual(estimate['tangent_delta_m'][2], 0.)
+        self.assertFalse(estimate['motion_authorized'] or estimate['contact_authorized'])
+        self.assertEqual(s.lateral('sample', 'left', **args)['status'], 'unknown')
+        args['version'] += 1
+        self.assertEqual(s.lateral('sample', 'right', **args)['status'], 'unknown')
