@@ -116,3 +116,36 @@ surface and empty-space masks. Occluded, conflicting and indeterminate
 points abstain. This can test a predicted surface displacement, not identify
 an object, prove a grasp or certify a safe action. These diagnostics are
 separate from the live agent and introduce no additional robot tools.
+
+## Candidate selection in simulation
+
+The [RAP interfaces](https://github.com/maitrix-org/llm-reasoners/blob/main/reasoners/base.py)
+separate action enumeration, world transitions and evaluation. The
+[CLIPort evaluation loop](https://github.com/cliport/cliport/blob/master/cliport/eval.py)
+commits one action before taking the next observation. This implementation
+borrows those boundaries. It uses neither library, trained weights nor tree search.
+
+1. Construct a new `ForecastEvaluator` for each model revision. Its four
+   entry points run in the existing isolated worker. Only `measure` receives
+   current RGB and XYZ arrays. Keep a bounded window of public observations
+   and remeasure it if the source changes.
+2. Pass the resulting `History` to `planning.choice.decide`. Program mode
+   reads chronological measurements and records. Graph mode indexes the
+   same observations by key and time and exposes incoming actions as edges.
+   The first incoming action is preserved. A round trip checks equality.
+3. The model proposes two to four primitives, predicts measured fields
+   for each, and writes the scalar utility. Utility receives history and one
+   forecast, without an action or candidate index. The host maximizes utility
+   with a recorded first-index tie break. Equal forecasts share a score
+   only within that decision. A field intervention restores its current
+   value for every alternative, recording ties separately from reversals.
+4. Call `dispatch_choice` only on the simulation host. It checks the current
+   step before issuing the selected primitive. Discard the decision and
+   read a new observation and execution receipt before choosing again.
+   A planning failure is an attempted command with zero executed motion.
+
+These are development interfaces for the same runtime. They do not modify
+the frozen benchmark launcher or expose new MCP tools. Both modes allow
+model-written Python. A difference between separately sampled programs
+can reflect sampling or measurement changes. Replacing a forecast field
+tests score sensitivity only, not whether another action would have succeeded.

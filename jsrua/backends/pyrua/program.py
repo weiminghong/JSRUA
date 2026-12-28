@@ -135,3 +135,63 @@ def isolated(original):
                     record["error"] = "request failed"
             return result
     return Isolated
+
+
+class ForecastEvaluator:
+    """One model source, fresh workers per stage, no motion capabilities."""
+
+    def __init__(self, source, on_compiled):
+        import ast
+        from pyrualean.sandbox import blocked_names
+        names = [n.name for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)]
+        if blocked_names(source) or any(names.count(k) != 1 for k in
+                                        ("measure", "propose", "predict", "value")):
+            raise ValueError("invalid policy source")
+        self.source = source
+        self.on_compiled = on_compiled
+
+    def _invoke(self, stage, body, callbacks):
+        source = self.source + "\n\ndef run(robo):\n" + "".join(
+            "    " + line + "\n" for line in body.splitlines())
+        outputs = []
+        execute(source, {**callbacks, "robot.report": outputs.append},
+                on_compiled=lambda raw: self.on_compiled(stage, raw))
+        if len(outputs) != 1:
+            raise ValueError("expected exactly one stage result")
+        return outputs[0]
+
+    def __call__(self, stage, *args):
+        if stage not in ("propose", "predict", "value"):
+            raise ValueError("unknown policy stage")
+        return self._invoke(stage, f"robo.report({stage}(*robo.inputs()))",
+                            {"robot.inputs": lambda: args})
+
+    def measure(self, rgb, xyz, state):
+        import numpy as np
+
+        def frame(cam, kind):
+            if cam not in ("head", "left_wrist", "right_wrist") or kind not in ("rgb", "xyz"):
+                raise ValueError("invalid sensor")
+            a = rgb[cam] if kind == "rgb" else xyz[cam]
+            return np.asarray(a, dtype="u1" if kind == "rgb" else "<f4").tobytes().hex()
+
+        body = """rgb, xyz = {}, {}
+for c in ('head','left_wrist','right_wrist'):
+    rgb[c] = np.frombuffer(bytes.fromhex(robo.frame(c,'rgb')),dtype='u1').reshape(240,320,3)
+    xyz[c] = np.frombuffer(bytes.fromhex(robo.frame(c,'xyz')),dtype='<f4').reshape(240,320,3)
+robo.report(measure(rgb,xyz,robo.inputs()))"""
+        result = self._invoke("measure", body, {"robot.frame": frame, "robot.inputs": lambda: state})
+        if not isinstance(result, dict) or not 1 <= len(result) <= 24:
+            raise ValueError("invalid measurement count")
+        return result
+
+
+def dispatch_choice(robo, decision):
+    """Commit the selected primitive once, from the current RoboTwin state."""
+    from jsrua.planning.choice import command
+    state = robo.state()
+    if state.terminated or state.truncated or state.step != decision.step:
+        raise ValueError("stale decision or episode ended")
+    args = command(decision.action)
+    primitive = {"move_to": robo.move_to, "set_gripper": robo.set_gripper}[args.pop("action")]
+    return primitive(**args)
