@@ -89,3 +89,30 @@ Passing the probes covers these specific channels, not all possible leaks.
 Run `python -B -m unittest discover -s tests -t .` from the repository root
 with the external dependencies in THIRD_PARTY.md. The tests use no model or
 live robot. Linux-only isolation tests must run on Linux before deployment.
+
+## Offline policy diagnostics
+
+Use `jsrua.runtime.receipts.matched_replay` with a `feedback.History` of
+public scalar measurements and sanitized records containing only `idx`,
+`state` and the incoming `action`. The first record anchors the window.
+Supply execution receipts separately, keyed by the following destination
+indices. Use `complete_runs` to split logs at gaps, partial executions and
+planning failures. A receipt confirms execution counts, not task success.
+Never include evaluation state, outcomes or future observations in history.
+
+The caller provides an isolated evaluator for `choose(H,A,u)` and
+`predict(H,A,u)`. Both use earlier observations H, robot records A and
+a candidate command u. Each call must start a fresh worker. The four returns
+cover a decision, a stale-readout intervention, forecast residuals in time
+order, and the same data indexed by measurement on a temporal graph. Pair
+checks reject inconsistent decisions and numeric evidence. After any command
+diverges from the log, score only individual proposals on original prefixes.
+
+`contrast` instruments simple literal-Boolean helpers and selected XYZ
+medians. Run instrumented source only in the isolated worker. Verify the
+original readout, sensor names and row indices on the host before looking
+up points. Compare two translations using a callback that returns Boolean
+surface and empty-space masks. Occluded, conflicting and indeterminate
+points abstain. This can test a predicted surface displacement, not identify
+an object, prove a grasp or certify a safe action. These diagnostics are
+separate from the live agent and introduce no additional robot tools.
