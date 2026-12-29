@@ -1,151 +1,126 @@
-# One Program entry point
+# RUA 如何判断哪些场景误差值得修正
 
-The supported import is `from jsrua.agent.session import toolkit`. Wrap a fresh
-PyRUA-Lean Program class once for each episode. Use Program mode with no VLA.
-The host supplies the user task, current calibrated images and an episode log.
-Do not give the policy a host object, a replay directory or an API client.
+## 研究问题
 
-## Call flow
+机器人在精细操作中需要决定，下一条指令还依赖哪些可见或已被遮挡的部位。
+同样大小的重建误差，可能只改变外观，也可能改变应该先移动哪只手、移动多远，
+或是否应继续。只优化整幅图的重建质量，不能说明有限的观测预算应该花在哪里。
 
-Formerly the host loaded authored.py, which called agent9.py and a mixture
-of numbered planning modules. An older toolkit could also be constructed
-from agent9.py. The scene extension passed generated Python to the in-process
-Program executor. There is now one toolkit. A new revision edits that toolkit
-in place. Git records the earlier source.
+**待证主张**　在同样的动作候选、可用相机、模型与调用预算下，让智能体提出
+多个与当前观测相容的局部解释，比较这些解释对下一条指令的影响，并针对有分歧
+的部位追加核验，有机会减少不改变控制的观测，同时维持或提高操作成功率。
+这是对 RUA 运行机制的假设。现有实现检查结构和读数是否对齐，几何解释是否真的
+合理、是否覆盖真相以及候选动作质量仍由模型决定。
+
+两个设计案例说明了该问题。双臂抬升时，一个位置读数可能提高，同时另一处相对
+关系已经改变。闭爪后的遮挡可能同时容纳物体随手和留在原处两种解释。这要求在
+下一条指令之前允许修订。案例只用于设计。运行提示不含物体名称、运动规则、
+选臂策略、测量阈值或历史答案。
+
+## 当前唯一入口
 
 ```text
-trusted host
-  session.toolkit -> PyRUA Program adapter -> runtime.program.execute
-    isolated worker: run(robo) -> JSON request
-    trusted parent: explicit per-episode callback
-      scene.program -> scene compiler -> components / observations
-      scene.propose -> planning -> revision checks
-      scene.perform -> validate current offer -> control -> calibrated adapter
-      robot.* -> existing native primitive and submit checks
-    current measurement / result -> worker -> bounded output
-  session -> current episode feedback
+session.toolkit → isolated.run_program → Python worker → capabilities
+   scene.reconstruct → capture → isolated QuickJS build → extract → validate
+   scene.components → current state and alternative interpretations
+   scene.propose → one menu → predict and value per interpretation
+       strict disagreement → optional reserved depth → rescore same menu
+       missing evidence, tie or unresolved disagreement → no ticket
+   scene.perform → consume ticket → dispatch_choice → native PyRUA primitive
+       incomplete receipt → stop and inspect
+       complete receipt → refresh before any further command
 ```
 
-The host keeps object identities and pending proposals. A builder is scoped to
-one program. Compiling consumes its handle. A changed observation can invalidate
-a proposal. Re-propose against the updated measurement. Missing depth stays
-unknown. The optional Blender subprocess receives numeric geometry only.
-It never runs generated source. Graph checks do not establish a good grasp.
-Native commands do not automatically use the scene planner.
-
-## Module ownership
-
-| Former files | Current location and responsibility |
+| 模块 | 负责内容 |
 | --- | --- |
-| authored, agent9, workflow | agent/session, store, workflow. Episode state and feedback |
-| scene_program, scene9, compiler9, entity10 | scene. Declarations, state and compilation |
-| association10, visibility10, surfaces, fit, sections10, sight10, line10 | perception. Observation association and local geometry |
-| memory9, evidence13 | memory. Tracks and support |
-| grasp10, grasp13 | planning/front_layer and candidates. Both computations have callers |
-| decision10, decisions, motionplan, path9, alternatives, geometry8, approach10, placement10, reach10, viewpoint10 | planning. Candidate generation and motion checks |
-| policy14, feedback10, focus13, reobserve10, refine13 | revision. Feedback and new measurements |
-| coupling10 | control. Relative motion evidence |
-| depth_check, depth_worker | backends/blender. Numeric validation |
-| binding7 | Calibrated RGB-D, kinematics and native path adapter |
+| [session](../jsrua/agent/session.py) | 按 episode 装配一次入口，生成对应协议，保持反馈预算 |
+| [program](../jsrua/backends/pyrua/program.py) | 白名单、原生指令、Program 源码编译回执 |
+| [windows](../jsrua/perception/windows.py) | 读取当前画面与标定，裁剪，投影指定的表面位置 |
+| [extract](../jsrua/runtime/extract.js) | 遍历真实 Three.js 对象，提取层级、变换和局部范围 |
+| [live](../jsrua/scene/live.py) | 当前估计、可能解释、最多四帧历史、动作后修订和失效处理 |
+| [choice](../jsrua/planning/choice.py) | 生成一次候选、分支预测与打分、动作分歧、离线读数干预 |
+| [JS worker](../jsrua/runtime/js_worker.py) | 限时 QuickJS 上下文、固定 Three.js 依赖、独立编译 |
+| [limits](../jsrua/runtime/limits.py) | Linux 进程资源限制和系统调用许可清单 |
 
-Removed the old toolkit factories, transfer review wrapper, obsolete scene
-attachment and their unused guard toolchain. No historical policy is imported
-by the current package. Run historical audits outside the agent. Never resume
-a frozen run with new source hashes.
+程序持久化的对象是构造源码、小型记忆和读数。场景包含物体、部件和操作需要的
+局部参考系。纹理、灯光、完整桌面和全场景网格无需进入控制上下文。和运动路径
+相关的遮挡及障碍依然重要。没有观测不能解释为空闲空间。图像由原生接口读取，
+JS 只接收裁剪的区域。主链不请求 world_map，不构建点云，不使用视频生成器或 VLA。
 
-## Isolation and compatibility
+## 分歧如何进入控制
 
-Linux with libseccomp.so.2 is required. Each invocation starts a fresh Python
-interpreter with isolated imports, a small environment, closed inherited
-descriptors and a temporary working directory. The trusted bootstrap loads
-NumPy and installs a syscall allowlist before reading source. The worker
-cannot open files, create sockets or start processes. It has no persistent
-workspace files. Use inline code only. The parent validates method names and
-dispatches JSON data. There is no fallback to in-process execution.
+设候选集合为 A，当前解释为 S₁ 到 Sₖ。模型对每个解释和每个动作预测下一次
+可测的读数，用其价值函数产生分数。每个解释都有严格最优且最优动作为同一项时，
+宿主才可发出该项的一次性凭据。这个判断只在给出的候选和解释内成立。
 
-This is a restricted subset of PyRUA. File-based helpers, arbitrary imports,
-native return-object methods and arbitrary Python callbacks are unsupported.
-Timeouts bound worker I/O, not an already executing native primitive. The
-host must enforce its own primitive limits. Only code and primitive arguments
-needed for the current run should be supplied. Replay storage, model transport
-and the integrity of host callbacks are outside the worker boundary. This
-is an offline-tested implementation, not a security certification.
+若严格最优动作不同，且预留了另一台相机，宿主先记录各分支的预测和选择，再从
+同一时刻的额外视图读取对应表面位置的轴向深度。每对选了不同动作的解释都必须
+至少有一个同名部位，在一侧与观测相符，另一侧落在观测表面前的空域。
+模型用新增读数重算原候选。分歧未解除就不发凭据。缺失和打平
+也会拒绝。没有额外视图时可由下一轮重新构建或改动提案。系统没有内置的主动移腕
+规划器。已经发出的长原语也不能在内部打断。
 
-Both RoboTwin arms use the same inline Program contract. Apply
-`inline_prompt` from `jsrua.backends.pyrua.contract` to the upstream prompt
-before adding any scene instructions. The host must supply the pinned
-RPent guide under the episode workspace. `robo.guide()` returns its verified
-UTF-8 text on demand. The worker never receives a filesystem handle. No
-guide path or file name can be selected by the policy. Only `code` is
-accepted by `run_program`. This differs from the original file-based API.
+对一个投影点，宿主检查其周围 3×3 像素，缺测或越界视作未知。以中心深度除以
+较小焦距得到一像素尺度。九个深度都在该尺度内才记为相符。全部比预期远且超出
+该尺度，才记为预测点位于空域。前景遮挡与混合边界均不作判别证据。这是待校准
+的工程近似，横向像素尺度不等于深度噪声的实测上界。单点几何修正可用
+`fitSite` 求与两至三条视线平方距离之和最小的位置，同时报告各视图的重投影误差。
+模型负责匹配部位。两条近乎平行的视线不能提供可靠深度，即使重投影误差很小。
 
-The private loopback MCP fixture uses `tests/isolation/mcp_probe.py` to
-place a fresh random marker outside the episode, check the prompt, tool
-results and image bytes, and exercise denied paths and a linked file.
-It also simulates an unavailable worker and checks that no action occurs.
-These probes use a stationary test backend and never run in live episodes.
-Passing the probes covers these specific channels, not all possible leaks.
+动作完整执行后，下一次构造可读取上次核验的深度和步号。每次只把真实动作写入
+历史。其他解释的分数可以用于审计，不会以执行结果的身份进入下一帧。
 
-Run `python -B -m unittest discover -s tests -t .` from the repository root
-with the external dependencies in THIRD_PARTY.md. The tests use no model or
-live robot. Linux-only isolation tests must run on Linux before deployment.
+补看指宿主针对分歧追加的一次深度查询。相机帧已经由环境记录。额外查询节省的
+计算、工具成本和实际移动相机的成本须分开统计。原始任务卡可能已含对应 RGB，
+外层 Program 也能主动查阅相机。只能保证本次 build 的自动裁剪排除了预留相机，
+不能声称模型从未见过该视角。模型也可能靠评分偏好达成一致，不能把一致解释为
+抓取、无碰撞或预测正确的证据。
 
-## Offline policy diagnostics
+## 比较与证伪
 
-Use `jsrua.runtime.receipts.matched_replay` with a `feedback.History` of
-public scalar measurements and sanitized records containing only `idx`,
-`state` and the incoming `action`. The first record anchors the window.
-Supply execution receipts separately, keyed by the following destination
-indices. Use `complete_runs` to split logs at gaps, partial executions and
-planning failures. A receipt confirms execution counts, not task success.
-Never include evaluation state, outcomes or future observations in history.
+| 条件 | 交给模型的能力 | 可以解释的差异 |
+| --- | --- | --- |
+| A base | PyRUA 内联控制与原生动作 | 整套系统相对参考流程的代价和收益，动作接口不同 |
+| B graph | 可执行 JS 更新可编辑动态图，提供相同计算库、输入与分歧逻辑 | 显式构造 Three.js 对象层级的额外价值 |
+| C snapshot | 构造后释放场景源码，仍保留组件、记忆与控制函数 | 自动保留构造程序能否节省重复提交 |
+| D program | 在每个完整动作后重新运行同一局部构造程序 | 完整机制 |
 
-The caller provides an isolated evaluator for `choose(H,A,u)` and
-`predict(H,A,u)`. Both use earlier observations H, robot records A and
-a candidate command u. Each call must start a fresh worker. The four returns
-cover a decision, a stale-readout intervention, forecast residuals in time
-order, and the same data indexed by measurement on a temporal graph. Pair
-checks reject inconsistent decisions and numeric evidence. After any command
-diverges from the log, score only individual proposals on original prefixes.
+C 允许外层程序原样重交源码。同源重交若能复现 D，不能把两者的差异解释成控制
+表达力。B 也能实现与 D 等价的计算。若 B 的成功率、成本和程序可靠性相当，应
+放弃 JS 层级本身有独立优势的说法。这四组无法单独识别按分歧补看的贡献。
 
-`contrast` instruments simple literal-Boolean helpers and selected XYZ
-medians. Run instrumented source only in the isolated worker. Verify the
-original readout, sensor names and row indices on the host before looking
-up points. Compare two translations using a callback that returns Boolean
-surface and empty-space masks. Occluded, conflicting and indeterminate
-points abstain. This can test a predicted surface displacement, not identify
-an object, prove a grasp or certify a safe action. These diagnostics are
-separate from the live agent and introduce no additional robot tools.
+检验主张还需要固定同一程序、候选和图像预算，比较从不追加、总是追加、按分歧
+追加和相同预算预排的随机追加。宿主通过 `ReviewRule` 选择 `never`、`always`、
+`disagreement` 或 `scheduled` 并指定可选总预算。最后一种接收执行前已选定的步号，
+不从结果倒推采样。实际查询次数还取决于早停、重建和相机可用性，需要单独报告。
+这些代码尚未完成验证，未运行任务评测。
+同时报告未见任务的成功率、原语次数、模型调用与 token、额外相机读取次数、耗时、
+拒绝率、错误放行率。若查询减少来自更多停机，或者等预算随机查询同样有效，
+主张不成立。另统计模型是否自行提出可区分的解释。模型只给单一解释时不会触发分歧，
+必须保留在总体结果中。
 
-## Candidate selection in simulation
+每次选择记录真实步号、场景版本、来源摘要、候选、预测、分数和执行回执。
+用 `audit_scene_actions` 对齐宿主记录与完整 PyRUA Ledger，逐条核实候选、
+实际指令以及环境步数。工具反馈只含部分记录，不可替代完整账本。额外深度
+读取数只统计宿主复核。统计总读取成本还需计入外层程序和构造过程的调用。
+离线 readout_effect 固定候选和当前机器人状态，只替换最近的标量读数。它反映
+分数对变量的敏感性。历史分叉之后没有另一条真实轨迹，不能推算成功率。
 
-The [RAP interfaces](https://github.com/maitrix-org/llm-reasoners/blob/main/reasoners/base.py)
-separate action enumeration, world transitions and evaluation. The
-[CLIPort evaluation loop](https://github.com/cliport/cliport/blob/master/cliport/eval.py)
-commits one action before taking the next observation. This implementation
-borrows those boundaries. It uses neither library, trained weights nor tree search.
+## 参考与边界
 
-1. Construct a new `ForecastEvaluator` for each model revision. Its four
-   entry points run in the existing isolated worker. Only `measure` receives
-   current RGB and XYZ arrays. Keep a bounded window of public observations
-   and remeasure it if the source changes.
-2. Pass the resulting `History` to `planning.choice.decide`. Program mode
-   reads chronological measurements and records. Graph mode indexes the
-   same observations by key and time and exposes incoming actions as edges.
-   The first incoming action is preserved. A round trip checks equality.
-3. The model proposes two to four primitives, predicts measured fields
-   for each, and writes the scalar utility. Utility receives history and one
-   forecast, without an action or candidate index. The host maximizes utility
-   with a recorded first-index tie break. Equal forecasts share a score
-   only within that decision. A field intervention restores its current
-   value for every alternative, recording ties separately from reversals.
-4. Call `dispatch_choice` only on the simulation host. It checks the current
-   step before issuing the selected primitive. Discard the decision and
-   read a new observation and execution receipt before choosing again.
-   A planning failure is an attempted command with zero executed motion.
+[AuraWorld](https://github.com/NoizAI/AuraWorld/blob/main/aura/proxy/page/shell.js)
+提供了自由编写 Three.js 后遍历实际场景的参考。
+[OmniSyntax](https://banyuanhao.github.io/OmniSyntax-Page/omnisyntax.pdf#page=8)
+展示了直接读取程序与读取渲染图的区别。
+[Coding-WAM](https://arxiv.org/html/2612.42338v1#S3)
+启发针对操作选择重建细节，其下游有训练策略。
+[RAP](https://github.com/maitrix-org/llm-reasoners/blob/main/reasoners/base.py)
+将候选、转换和价值拆开。这里不主张首创可编程场景、主动感知、多假设决策或
+在线系统辨识。需要证明的部分在首次执行中由智能体自行生成的解释能否有效指导
+有限的视觉核验。
 
-These are development interfaces for the same runtime. They do not modify
-the frozen benchmark launcher or expose new MCP tools. Both modes allow
-model-written Python. A difference between separately sampled programs
-can reflect sampling or measurement changes. Replacing a forecast field
-tests score sensitivity only, not whether another action would have succeeded.
+生产环境只在具备 Linux 隔离能力时运行。生成代码不能取得文件、网络或宿主机器人
+对象。宿主只开放白名单回调。工作进程校验源码编译摘要，拒绝回退。冻结需要
+覆盖 Python、extract.js、依赖锁和外部启动配置，禁止复用旧批次。旧的几何校验
+库仅供离线复核。JS 主链使用 PyRUA 原生运动规划，未继承原几何库的额外接触
+和轨迹检查。当前只面向仿真，尚无实机安全依据。

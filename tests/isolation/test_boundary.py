@@ -7,9 +7,8 @@ from unittest.mock import patch
 
 from jsrua.backends.pyrua.program import capabilities
 from jsrua.runtime.program import dispatch, execute
-from jsrua.scene.program import Program
 from jsrua.backends.pyrua import contract
-from tests.isolation.mcp_probe import HistoryProbe
+from tests.isolation.mcp_probe import GRAPH_PROBE, HistoryProbe
 
 
 class Boundary(unittest.TestCase):
@@ -55,20 +54,13 @@ class Boundary(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dispatch({}, [key, [], {}])
 
-    def test_builder(self):
-        class Fake:
-            def program(self):
-                return Program(1, 1)
-
-            def compile(self, p):
-                return list(p.nodes)
-        robot = type("Robot", (), {"scene": Fake()})()
-        api = capabilities(robot)
-        key = api["scene.program"]()
-        api["builder.object"](key, "item", views={"head": [1, 2]})
-        self.assertEqual(api["scene.compile"](key), ["item"])
-        with self.assertRaises(KeyError):
-            api["scene.compile"](key)
+    def test_no_builder_or_implicit_fallback(self):
+        robot = type("Robot", (), {"scene": object()})()
+        with self.assertRaises(ValueError):
+            capabilities(robot)
+        for key in ("scene.program", "scene.compile", "builder.object"):
+            with self.assertRaises(ValueError):
+                dispatch(capabilities(object()), [key, [], {}])
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux seccomp required")
@@ -93,19 +85,22 @@ class Worker(unittest.TestCase):
         self.assertEqual(len(events), 2)
 
     def test_scene_program(self):
-        class Scene:
-            def program(self):
-                return Program(1, 1)
-
-            def compile(self, p):
-                return list(p.nodes)
-        robot = type("Robot", (), {"scene": Scene()})()
-        source = """def run(robo):
-    p = robo.scene.program()
-    p.object('part', views={'head': [2, 3]})
-    print(robo.scene.compile(p))
+        from jsrua.scene.live import LiveScene
+        from tests.unit.test_live import Robot, BUILD, WINDOWS, POLICY
+        robot = Robot()
+        robot.scene = LiveScene(robot, lambda event: None)
+        message = execute("def run(robo):\n" + GRAPH_PROBE, capabilities(robot))
+        self.assertIn("scene program checked", message)
+        self.assertEqual(robot.calls, [])
+        source = f"""def run(robo):
+    s = robo.scene
+    s.reconstruct({BUILD!r}, {WINDOWS!r}, {POLICY!r})
+    print(s.components()['nodes']['end']['parent'])
+    s.perform(s.propose()['ticket'])
+    print(s.components()['step'])
 """
-        self.assertEqual(execute(source, capabilities(robot)).strip(), "['part']")
+        self.assertEqual(execute(source, capabilities(robot)).strip(), "bar\n1")
+        self.assertEqual(len(robot.calls), 1)
 
     def test_current_episode(self):
         code = """def run(robo):

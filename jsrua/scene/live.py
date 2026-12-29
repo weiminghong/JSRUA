@@ -1,0 +1,291 @@
+"""Episode-scoped scene computation between real RoboTwin primitive calls."""
+from copy import deepcopy
+from dataclasses import asdict
+from hashlib import sha256
+import json
+from secrets import token_hex
+from time import perf_counter
+
+from jsrua.perception.windows import (
+    NAME, calibrated_depth, capture, check_windows, evidence, separating_sites, vector,
+)
+from jsrua.planning.choice import ReviewRule, compare_scenes, number
+from jsrua.runtime.feedback import History
+from jsrua.runtime.javascript import javascript
+
+
+def source_id(text):
+    if type(text) != str or not text.strip() or len(text.encode()) > 49152:
+        raise ValueError("invalid inline JS")
+    return sha256(text.encode()).hexdigest()
+
+
+def validate(result):
+    nodes, values = result["nodes"], result["readout"]
+    if type(nodes) != dict or not 1 <= len(nodes) <= 32:
+        raise ValueError("component count")
+    for name, node in nodes.items():
+        if not NAME.fullmatch(name) or set(node) != {"matrix", "parent", "site", "bounds"}:
+            raise ValueError("component fields")
+        if type(node["site"]) != bool:
+            raise ValueError("invalid site")
+        m = vector(node["matrix"], (16,))
+        if m[3::4].tolist() != [0, 0, 0, 1]:
+            raise ValueError("non-affine transform")
+        if node["bounds"] is not None:
+            lo, hi = vector(node["bounds"], (2, 3))
+            if (lo > hi).any():
+                raise ValueError("inverted local bounds")
+        parent, seen = node["parent"], {name}
+        while parent is not None:
+            if parent not in nodes or parent in seen:
+                raise ValueError("unknown or cyclic parent")
+            seen.add(parent)
+            parent = nodes[parent]["parent"]
+    if (type(values) != dict or not 1 <= len(values) <= 24 or
+            any(not NAME.fullmatch(k) or not (v is None or number(v)) for k, v in values.items())):
+        raise ValueError("invalid readout")
+    if type(result["memory"]) != dict or len(json.dumps(result["memory"], allow_nan=False)) > 8192:
+        raise ValueError("memory budget")
+
+
+def current_branch(history, candidate, crops, forecast):
+    """Share the actual past. A competing interpretation cannot append an event."""
+    validate(candidate)
+    row = history.records[-1]
+    primary = row["state"]["nodes"]
+    nodes, values = candidate["nodes"], candidate["readout"]
+    if nodes.keys() != primary.keys() or values.keys() != history.observations[-1].keys():
+        raise ValueError("competing scenes require aligned identities and readouts")
+    state = dict(row["state"], nodes=nodes, evidence=evidence(nodes, crops),
+                 forecast_error=prediction_error(values, forecast))
+    return History((*history.observations[:-1], values),
+                   (*history.records[:-1], dict(row, state=state)))
+
+
+def prediction_error(values, forecast):
+    return {k: (values[k] - v if number(values.get(k)) and number(v) else None)
+            for k, v in (forecast or {}).items()}
+
+
+def with_check(history, views):
+    row = history.records[-1]
+    state = dict(row["state"], evidence={**row["state"]["evidence"], **views})
+    return History(history.observations, (*history.records[:-1], dict(row, state=state)))
+
+
+class LiveScene:
+    """One policy, one mutable scene. Branches share data, never an actuator."""
+    def __init__(self, robot, log, mode="program", *, review=ReviewRule()):
+        if mode not in ("program", "graph", "snapshot"):
+            raise ValueError("unsupported representation")
+        self.robot, self.log, self.mode = robot, log, mode
+        self.review, self.queries = review, 0
+        self.source = self.policy = self.identity = None
+        self.revision = 0
+        self.attempt = 0
+        self.pending = self.history = None
+        self.memory, self.nodes = {}, {}
+        self.ready = False
+        self.status = "uninitialized"
+        self.last_error = None
+        self.incoming = self.forecast = self.origin = None
+        self.paused = False
+        self.branches = ()
+        self.checks = None
+        self.previous_review = None
+
+    def begin(self):
+        self.paused = False
+        self.pending = None
+
+    def _state(self):
+        state = self.robot.state()
+        if state.truncated or state.terminated:
+            raise ValueError("episode ended")
+        return state
+
+    def _current(self):
+        if (self.paused or not self.ready or
+                self.history.records[-1]["idx"] != self._state().step):
+            self.pending = None
+            raise ValueError("current scene required")
+
+    def reconstruct(self, source, windows, policy, memory=None, *, check_camera=None):
+        self.pending, self.ready, self.status = None, False, "needs_build"
+        identity = (source_id(source), source_id(policy))
+        if self.paused:
+            raise ValueError("inspect primitive feedback first")
+        if not self.identity or identity[0] != self.identity[0] or memory is not None:
+            seed = {} if memory is None else deepcopy(memory)
+            if type(seed) != dict or len(json.dumps(seed, allow_nan=False)) > 8192:
+                raise ValueError("invalid seed")
+            self.history, self.nodes, self.incoming = None, {}, None
+            self.forecast = self.origin = None
+            self.previous_review = None
+            self.memory = seed
+        self.identity = identity
+        self.windows = deepcopy(check_windows(windows, check_camera))
+        self.check_camera = check_camera
+        self.source, self.policy = source, policy
+        self._refresh(self._state())
+        return self.components()
+
+    def _refresh(self, state):
+        started = perf_counter()
+        self.ready, self.pending, self.status = False, None, "needs_build"
+        frame = capture(self.robot, state, self.windows)
+        # A same-frame edit replaces an observation, never advances the estimator twice.
+        origin = (state.step, self.memory, self.nodes, self.incoming, self.forecast)
+        if self.origin and self.origin[0] == state.step:
+            origin = self.origin
+        _, memory, nodes, incoming, forecast = origin
+        frame["action"] = incoming
+        frame["previousReview"] = self.previous_review
+        kind = "graph" if self.mode == "graph" else "scene"
+        with javascript(self.source, kind) as run:
+            result = run("build", frame, memory, nodes)
+        if self.mode == "snapshot":
+            self.source = None
+        validate(result)
+        windows = check_windows(result.get("windows", self.windows), self.check_camera)
+        views = evidence(result["nodes"], frame["crops"])
+        values = result["readout"]
+        public = dict(arms=frame["arms"], nodes=result["nodes"], evidence=views)
+        record = dict(idx=state.step, state=public, action=incoming)
+        past, rows = (), ()
+        if self.history:
+            prev = self.history.records[-1]
+            if state.step == prev["idx"]:
+                record["action"] = prev["action"]
+                past, rows = self.history.observations[:-1], self.history.records[:-1]
+            elif state.step == prev["idx"] + 1 and incoming is not None:
+                past, rows = self.history.observations[-3:], self.history.records[-3:]
+        error = prediction_error(values, forecast if incoming and past else None)
+        public["forecast_error"] = error
+        history = History((*past, values), (*rows, record))
+        branches = [current_branch(history, candidate, frame["crops"], forecast)
+                    for candidate in result["alternatives"]]
+        self.log(dict(op="js_build", step=state.step, mode=self.mode, sources=self.identity,
+                      elapsed_s=perf_counter()-started,
+                      revision=self.revision+1, windows=self.windows, check_camera=self.check_camera, readout=values,
+                      record=record, error=error,
+                      alternatives=[dict(record=b.records[-1], readout=b.observations[-1])
+                                    for b in branches]))
+        self.branches, self.checks = (history, *branches), None
+        self.origin = origin
+        self.history, self.revision = history, self.revision + 1
+        self.windows, self.nodes, self.memory = windows, result["nodes"], result["memory"]
+        self.last_error, self.incoming, self.forecast = error, None, None
+        self.ready, self.status = True, "ready"
+
+    def summary(self):
+        return dict(mode=self.mode, revision=self.revision, status=self.status,
+                    extra_views=self.queries,
+                    step=self.history.records[-1]["idx"] if self.ready else None,
+                    error=self.last_error if self.ready else None)
+
+    def components(self):
+        self._current()
+        return deepcopy(dict(**self.summary(), **self.history.records[-1]["state"],
+                             readout=self.history.observations[-1], windows=self.windows,
+                             checks=self.checks, alternatives=[
+                                 dict(**b.records[-1]["state"], readout=b.observations[-1])
+                                 for b in self.branches[1:]]))
+
+    def _check_view(self, choices):
+        if self.checks is None:
+            step = self.history.records[-1]["idx"]
+            self.queries += 1
+            check = calibrated_depth(self.robot, self.check_camera, step)
+            self.checks = [evidence(b.records[-1]["state"]["nodes"], {"check": check})
+                           for b in self.branches]
+        pairs = separating_sites(self.checks, choices)
+        if any(not pair["sites"] for pair in pairs):
+            return None, pairs
+        return [with_check(h, v) for h, v in zip(self.branches, self.checks)], pairs
+
+    def propose(self):
+        started = perf_counter()
+        self.pending = None
+        self._current()
+        self.attempt += 1
+        with javascript(self.policy, "policy") as evaluate:
+            votes, reason = compare_scenes(self.branches, evaluate)
+        initial = [d.selected for d in votes]
+        pairs = []
+        queried = self.check_camera is not None and (
+            self.checks is not None or self.review.request(votes[0].step, reason, self.queries))
+        before_check = perf_counter()
+        if queried:
+            self.log(dict(op="js_before_review", step=votes[0].step, revision=self.revision,
+                          attempt=self.attempt,
+                          rule=self.review.mode, reason=reason, cached=self.checks is not None,
+                          sources=self.identity, votes=[asdict(d) for d in votes]))
+            checked, pairs = self._check_view(initial)
+            if checked is not None:
+                with javascript(self.policy, "policy") as evaluate:
+                    updated, reason = compare_scenes(checked, evaluate, candidates=votes[0].candidates)
+                if updated[0].forecasts[0].keys() != votes[0].forecasts[0].keys():
+                    raise ValueError("forecast fields changed during review")
+                votes = updated
+            elif reason == "disagreement":
+                reason = "indistinguishable"
+        decision = votes[0]
+        result = dict(**asdict(decision), revision=self.revision, abstain=reason,
+                      initial=initial, checks=self.checks if queried else None, separating=pairs,
+                      alternatives=[asdict(d) for d in votes[1:]])
+        finished = perf_counter()
+        self.log(dict(op="js_decision", sources=self.identity, attempt=self.attempt,
+                      elapsed_s=finished-started, review_s=finished-before_check if queried else 0.,
+                      extra_views=self.queries, **result))
+        if reason is None:
+            ticket = token_hex(16)
+            self.pending = ticket, decision
+            result["ticket"] = ticket
+        return deepcopy(result)
+
+    def perform(self, ticket):
+        from jsrua.backends.pyrua.program import dispatch_choice
+        pending, self.pending = self.pending, None
+        self._current()
+        if not pending or type(ticket) != str or ticket != pending[0]:
+            raise ValueError("no current decision")
+        decision = pending[1]
+        action = decision.action
+        requested = action.get("steps", action.get("substeps"))
+        state = self._state()
+        if state.actions_left < requested:
+            raise ValueError("insufficient action budget")
+        # Invalidate before calling the backend, even when a caller catches an exception.
+        self.ready, self.paused, self.status = False, True, "inspect_receipt"
+        self.log(dict(op="js_dispatch", attempt=self.attempt, revision=self.revision, step=decision.step,
+                      action=action, predicted=decision.forecasts[decision.selected]))
+        receipt = dispatch_choice(self.robot, decision)
+        after = self.robot.state()
+        complete = (after.step == decision.step + 1 and receipt.arm == action["arm"]
+                    and receipt.stop_reason == "completed" and receipt.actions_used == requested
+                    and after.take_action_cnt - state.take_action_cnt == requested
+                    and not (after.terminated or after.truncated or receipt.terminated or receipt.truncated))
+        if action["action"] == "move_to":
+            complete = complete and receipt.planned and receipt.reached and list(receipt.target_xyz) == action["xyz"]
+        else:
+            complete = complete and receipt.target == action["val"]
+        self.log(dict(op="js_receipt", attempt=self.attempt, step=after.step, complete=complete,
+                      revision=self.revision, delta=after.take_action_cnt-state.take_action_cnt,
+                      executed=receipt.actions_used, stop=receipt.stop_reason))
+        if complete:
+            self.previous_review = (dict(step=decision.step, views=self.checks)
+                                    if self.checks is not None else None)
+            self.incoming = action
+            self.forecast = decision.forecasts[decision.selected]
+            if self.source is not None:
+                self._refresh(after)
+            else:
+                self.status = "needs_build"
+            self.paused = False
+        else:
+            self.history, self.memory, self.nodes = None, {}, {}
+            self.origin = self.forecast = self.incoming = None
+            self.previous_review = None
+        return dict(scene=self.summary(), receipt=receipt)

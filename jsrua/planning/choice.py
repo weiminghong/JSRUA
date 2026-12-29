@@ -11,6 +11,30 @@ import math
 from jsrua.runtime.feedback import History
 
 
+@dataclass(frozen=True)
+class ReviewRule:
+    """Set by the host before an episode. Scheduled indices refer to robot steps."""
+    mode: str = "disagreement"
+    steps: frozenset = frozenset()
+    budget: int | None = None
+
+    def __post_init__(self):
+        if self.mode not in ("never", "always", "disagreement", "scheduled"):
+            raise ValueError("unknown review mode")
+        if (type(self.steps) is not frozenset or any(type(i) != int or i < 0 for i in self.steps)
+                or (self.mode != "scheduled" and self.steps)):
+            raise ValueError("invalid review schedule")
+        if self.budget is not None and (type(self.budget) != int or self.budget < 0):
+            raise ValueError("invalid query budget")
+
+    def request(self, step, reason, used):
+        if self.budget is not None and used >= self.budget:
+            return False
+        return (self.mode == "always" or
+                (self.mode == "disagreement" and reason == "disagreement") or
+                (self.mode == "scheduled" and step in self.steps))
+
+
 def number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
@@ -77,7 +101,7 @@ class Decision:
         return deepcopy(self.candidates[self.selected])
 
 
-def decide(history: History, mode, evaluate):
+def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
     """evaluate runs each stage in a fresh process. Utility sees no action,
     ordinal, other candidate, private result, or cumulative execution budget.
     """
@@ -86,7 +110,7 @@ def decide(history: History, mode, evaluate):
     def call(name, *args):
         return evaluate(name, *deepcopy((state, *args)))
 
-    proposals = call("propose")
+    proposals = call("propose") if candidates is None else list(candidates)
     if type(proposals) is not list or not 2 <= len(proposals) <= 4:
         raise ValueError("expected two to four alternatives")
     actions = tuple(map(command, proposals))
@@ -121,7 +145,7 @@ def decide(history: History, mode, evaluate):
     # Replace one varying readout with its measured value in every branch.
     # A tie is recorded separately from a strict change of preference.
     without = {}
-    for key in predictions[0]:
+    for key in predictions[0] if diagnose else ():
         if len({p[key] for p in predictions}) < 2:
             continue
         alt = [{**p, key: current[key]} for p in predictions]
@@ -129,3 +153,59 @@ def decide(history: History, mode, evaluate):
         without[key] = dict(scores=values, selected=pick, tied=draw)
     return Decision(history.records[-1]["idx"], actions, predictions, scores,
                     winner, tied, without)
+
+
+def readout_effect(history, recorded, evaluate):
+    """Offline only. Replace the latest scalars, fixing candidates and all images'
+    extracted geometry. Never execute either choice or estimate task success.
+    """
+    if len(history.records) < 2 or history.records[-1]["idx"] != recorded.step:
+        raise ValueError("need the exact observed decision prefix")
+    old, current = history.observations[-2:]
+    if old.keys() != current.keys() or any(
+            not number(value) for row in (old, current) for value in row.values()):
+        raise ValueError("incomparable readouts")
+
+    if decide(history, "program", evaluate, candidates=recorded.candidates) != recorded:
+        raise ValueError("cannot reproduce recorded scores")
+    frozen = History((*history.observations[:-1], old), history.records)
+    alt = decide(frozen, "program", evaluate, candidates=recorded.candidates)
+    comparable = not (alt.tied or recorded.tied) and all(
+        number(v) for d in (recorded, alt) for p in d.forecasts for v in p.values())
+    return dict(step=recorded.step, selected=recorded.selected,
+                frozen=alt.selected, scores=alt.scores,
+                changed=(alt.selected != recorded.selected) if comparable else None)
+
+
+def compare_scenes(histories, evaluate, *, candidates=None):
+    """Vary only the latest scene. Never let a branch replace the action menu."""
+    if not 1 <= len(histories) <= 3:
+        raise ValueError("expected one to three interpretations")
+    if candidates is None:
+        alternatives = [dict(readout=h.observations[-1], state=h.records[-1]["state"])
+                        for h in histories[1:]]
+        candidates = evaluate("propose", deepcopy(context(histories[0], "program")),
+                              deepcopy(alternatives))
+        if type(candidates) is not list:
+            raise ValueError("expected an action array")
+    decisions = []
+    for h in histories:
+        if h.records[:-1] != histories[0].records[:-1] or h.observations[:-1] != histories[0].observations[:-1]:
+            raise ValueError("different evidence prefix")
+        row, anchor = h.records[-1], histories[0].records[-1]
+        if (row["idx"] != anchor["idx"] or row["action"] != anchor["action"] or
+                row["state"]["arms"] != anchor["state"]["arms"]):
+            raise ValueError("different robot state")
+        d = decide(h, "program", evaluate, candidates=candidates, diagnose=not decisions)
+        candidates = d.candidates
+        if decisions and d.forecasts[0].keys() != decisions[0].forecasts[0].keys():
+            raise ValueError("incomparable scene predictions")
+        decisions.append(d)
+    if any(h.observations[-1].get(k) is None or any(p[k] is None for p in d.forecasts)
+           for h, d in zip(histories, decisions) for k in d.forecasts[0]):
+        return decisions, "missing"
+    if any(d.tied for d in decisions):
+        return decisions, "tie"
+    if len({d.selected for d in decisions}) != 1:
+        return decisions, "disagreement"
+    return decisions, None

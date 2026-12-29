@@ -14,3 +14,5 @@
 !/jsrua/
 !/tests/
 !/docs/
+!/package.json
+!/package-lock.json

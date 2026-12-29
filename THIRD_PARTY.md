@@ -1,5 +1,11 @@
 # Dependencies and attribution
 
+The live agent uses [Three.js](https://github.com/mrdoob/three.js) 0.183.2
+(MIT) via npm and [quickjs-ng](https://pypi.org/project/quickjs-ng/) 0.18.0.2
+via Python. Both are installed separately. The generated scene and decision
+programs run in QuickJS. The WorldRUA, calibrated geometry and Blender
+dependencies below apply to offline geometry checks.
+
 - WorldRUA, revision `d22db312b518f69ca1be5a09ffdde1f2ad89faa3`.
   Set `JSRUA_WORLDRUA` to the checkout containing `rsr/`. The integration
   imports motion judging, policy and perception features. The front-layer

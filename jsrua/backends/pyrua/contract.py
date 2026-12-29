@@ -24,7 +24,7 @@ def read_guide(workspace):
     return raw.decode("utf-8")
 
 
-def inline_prompt(native):
+def inline_prompt(native, *, max_programs=None):
     """Replace only the pinned upstream Program instructions, before the API."""
     head, sep, rest = native.partition("# API reference (the `robo` object)")
     start = "# How the episode is scored"
@@ -34,8 +34,14 @@ def inline_prompt(native):
             or head.index(start) >= head.index(stop)):
         raise ValueError("unrecognized Program prompt")
     scoring = head[head.index(start):head.index(stop)].strip()
-    budget = "You may call it as many times as the budget allows."
-    if budget not in head[:head.index(start)]:
+    budget = head[:head.index(start)].rstrip().split("\n")[-1]
+    if max_programs is None:
+        expected = "You may call it as many times as the budget allows."
+    elif max_programs == 1:
+        expected = "You may call it EXACTLY ONCE:"
+    else:
+        expected = f"You may call it at most {max_programs} times;"
+    if not budget.startswith(expected):
         raise ValueError("unexpected Program budget")
     return (
         "# How you control the robot\n\n"
@@ -45,3 +51,11 @@ def inline_prompt(native):
         "Motion feedback includes head and both wrist views. " + budget +
         "\n\n" + scoring + "\n\n" + sep + rest
     )
+
+
+def operating_notes(text):
+    """Keep upstream operating advice, removing bullets tied to excluded APIs."""
+    import re
+    blocks = re.split(r"(?m)(?=^- |^## )", text)
+    excluded = ("world_map(", "sample_world_xyz(", "query_world_map(", "`render()`")
+    return "".join(block for block in blocks if not any(x in block for x in excluded))

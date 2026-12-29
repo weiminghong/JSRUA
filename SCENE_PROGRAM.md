@@ -1,39 +1,83 @@
-# Scene programs and control
+# Scene and control contract
 
-## Contract
+The inline Python entry is `run(robo)`. Inside it, set `s = robo.scene`.
+Use the JS strings and regions authored for the current scene.
 
-Astra writes Python inside the existing Program session. Calling the builder
-records the components produced by normal Python functions, loops and branches.
-The retained program consists of named observations, geometric hypotheses,
-relations and open-hand action recipes. The host never replays arbitrary Python
-or forwards generated source to Blender. A program can refer to established
-objects by name. Pixel references belong to the frame on which they were written.
+```python
+s.reconstruct(source, windows, policy, check_camera=optional_view)
+current = s.components()
+offer = s.propose()
+if "ticket" in offer:
+    result = s.perform(offer["ticket"])
+```
 
-1. **Compile.** Validate references and action inputs before staging measurements.
-   Use the existing atomic RGB-D registration and Blender depth checks. Bind
-   names to the resulting track IDs. A failed edit cannot install a partial graph.
-2. **Observe.** Keep site coordinates, visible patches, hand-relative predictions
-   and proposed solids separate. A missing point need not erase object identity.
-   Reproject supplemental patches into current views for inspection. Keep the
-   independent contact sample set and collision checks intact.
-3. **Evaluate.** Relations describe measured sites or a site relative to an
-   estimated volume. Unknown is distinct from false. Action recipes depend on
-   their target, parent chain, declared conditions and optional height reference.
-   Re-evaluate a derived value when its inputs change. Record what changed.
-4. **Act.** Preview on demand. Recheck the proposed action against current
-   measurements, both arms and obstacles before one noncontact step. A changed
-   dependency cannot silently switch targets. With an unavailable site, request
-   a new measurement or review a same-ID replacement. No relation grants contact.
-5. **Revise.** After feedback, update the graph before reporting to the next
-   program. Retain identity through occlusion. Reject a new binding until the
-   author commits a new graph. Never infer a grasp from a commanded closure.
+The ticket is necessary but does not oblige the caller to act. Inspect the
+selected command, receipt and updated scene. A stopped or partial primitive
+requires feedback review. Do not execute an old ticket or assume a successful
+grasp. The commands target a simulator.
 
-## Acceptance
+## Data entering the scene
 
-Use synthetic calibrated observations and the existing offline command tapes.
-Check declaration rollback, stale pixels, aliasing, changed relation inputs,
-independent branches, identity drift, occlusion, failed poses and no implicit
-contact. Check that supplemental surfaces reach the open-view search without
-expanding contact rights. Replay stops at the first differing request. Only
-a future matched experiment can establish whether Astra uses the interface
-or whether it improves task success.
+- `windows` maps short names to `[camera,row,column,height,width]`. Use head,
+  left_wrist or right_wrist. Up to eight crops and 8192 total pixels. Reserve
+  the name `check`. A check camera is excluded from all build crops.
+- `build(frame,memory,previousNodes)` receives the current step, actual arm
+  poses and gripper commands, incoming command if known and named crops. Each
+  crop has RGB bytes, optical-axis depth in metres or null, origin rc, camera
+  intrinsics K and world-to-camera CV extrinsics E. `unproject(crop,r,c)`
+  returns a THREE.Vector3 at a local pixel or null. For a landmark matched
+  across cameras, `fitSite([[crop,row,col],...])` fits a point to 2–3 optical
+  rays and reports pixel reprojection errors and distances to each ray.
+  It returns null on degenerate geometry. Good conditioning cannot establish
+  object identity. `frame.previousReview` carries the prior pre-action check
+  with its step index after a completed motion. It is historical evidence.
+- Construct any synchronous Three.js hierarchy. Give components stable names.
+  Set `userData.site=true` only on origins intended as visible surface sites.
+  Return `{root,readout,memory,windows,alternatives}`. Only root and readout
+  are required. The JS worker walks the object tree and extracts up to 32
+  named components, including parents, column-major world transforms, local
+  mesh bounds and site flags. Shapes, links and inferred identity are hypotheses.
+- The graph condition returns `nodes` in place of root. Each node has
+  `{parent,matrix,bounds,site}` where parent and bounds can be null.
+  It can edit previousNodes and run arbitrary JS with the same math functions.
+- Readouts are 1–24 named scalar estimates or null. Memory is a JSON object
+  bounded to 8192 serialized characters. Optional windows apply to the next
+  observation. Rebuilding the same step starts from the pre-frame memory.
+  Changing the build source or supplying a new memory seed starts a new history.
+- Up to two alternatives may supply matching nodes or roots and readouts.
+  They must use the same component IDs and readout names. They share the
+  factual prefix and never advance it. Only the primary build can write memory.
+
+## Data entering control
+
+A separate JS source defines `propose(h,alternatives)`, `predict(h,a)` and
+`value(h,p)`. Each stage starts in a fresh JS context. The history h contains
+up to four aligned measurements and records. A record has idx, incoming action
+and state with arms, nodes, evidence and primary forecast errors. The proposal
+stage can inspect the additional interpretations as an array of {readout,state}.
+
+Propose 2–4 distinct commands. Allowed forms are `move_to` with arm, xyz,
+optional quat and substeps, and `set_gripper` with arm, val and steps. Use world
+EEF coordinates in metres, quaternion wxyz and 1–50 native steps. A gripper
+command of 0 closes and 1 opens. Forecast a common subset of 1–6 readout
+fields for every candidate. Higher finite utility wins. Equal predictions
+share a score. Missing forecast inputs, ties or disagreement withhold a ticket.
+
+By default, a strict disagreement triggers an optional reserved camera query
+at the same time index. Each pair with different preferred commands needs
+a common site consistent with depth in one branch and predicted in free
+space in the other. The controller sees `state.evidence["id/check"]` with
+expected_m, observed_m and residual_m, then scores the same commands again.
+Residual is observed minus expected axial depth. Foreground occlusion does not
+demonstrate motion, object identity or grasp. The host attaches no task labels.
+
+The host consumes a ticket before dispatch and rechecks the episode step,
+budget and command. The next observation can advance history only after a
+consistent full receipt. Snapshot mode discards the scene source after each
+build and needs resubmission. Source reuse in program mode does not preserve a
+mutable JS heap. Each invocation re-executes the build on bounded input.
+
+The three scene conditions allow state, RGB, depth, camera metadata, show,
+the pinned guide and the four scene methods. They expose no direct motion or
+world-map callback. Base keeps the native motion calls and no scene extension.
+Keep untrusted code out of the host. Only Linux uses the production transport.

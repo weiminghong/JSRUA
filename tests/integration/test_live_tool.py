@@ -1,0 +1,188 @@
+"""Real PyRUA toolkit and robot API, synthetic image and actuator backend."""
+from contextlib import ExitStack
+from importlib.util import find_spec
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+import numpy as np
+
+from jsrua.agent.session import episode_prompt, toolkit
+from jsrua.runtime.program import dispatch
+from jsrua.runtime.receipts import audit_scene_actions
+from tests.unit.test_live import BUILD, GRAPH, POLICY, WINDOWS, Robot, fixture_engine
+
+
+class Backend:
+    def __init__(self):
+        self.sensor = Robot()
+
+    def env_steps(self):
+        return self.sensor.used
+
+    def solved(self):
+        return False
+
+    def artifact(self, name, step=-1):
+        robot = self.sensor
+        assert step in (-1, robot.step)
+        if name.endswith("_camera_meta.json"):
+            return json.dumps(robot.camera_meta("head", step=robot.step)).encode()
+        raw = io.BytesIO()
+        if name.endswith("_rgb.png"):
+            Image.fromarray(robot.image("head", step=robot.step)).save(raw, "PNG")
+        elif name.endswith("_depth.npy"):
+            np.save(raw, robot.depth("head", step=robot.step))
+        else:
+            raise AssertionError("unexpected artifact")
+        return raw.getvalue()
+
+    def execute_tool(self, name, args):
+        robot = self.sensor
+        payload = {}
+        if name == "move_to":
+            move = robot.move_to(**args)
+            payload["log"] = dict(result=dict(plan_status="Success", final_dist_m=0.,
+                                             final_eef_xyz=move.target_xyz, stop_reason="completed",
+                                             executed_steps=move.actions_used, waypoints=move.actions_used))
+        elif name != "view_env_state":
+            raise AssertionError("unexpected primitive")
+        state = dict(robot_state={}, episode_status=dict(take_action_cnt=robot.used, step_lim=100))
+        return dict(**payload, step=robot.step, state=state)
+
+
+def cell(build, mode="program"):
+    if mode == "base":
+        return """def run(robo):
+    robo.move_to("left",[.01,0,.8],substeps=3)
+    print("one move")
+"""
+    refresh = "        s.reconstruct(source, windows, policy)" if mode == "snapshot" else ""
+    return f"""def run(robo):
+    s=robo.scene
+    source,windows,policy = {build!r},{WINDOWS!r},{POLICY!r}
+    s.reconstruct(source, windows, policy)
+    for _ in range(2):
+        d=s.propose()
+        r=s.perform(d["ticket"])
+{refresh}
+        assert s.components()["status"]=="ready"
+    print("two moves")
+"""
+
+
+def fixed_transport(source, callbacks, timeout, *, on_compiled):
+    # Windows has no seccomp. Send only the known fixture packets, no Python eval.
+    if source == cell(None, "base"):
+        on_compiled(source.encode())
+        dispatch(callbacks, ["robot.move_to", ["left",[.01,0,.8]], {"substeps":3}])
+        return "one move\n"
+    snapshot = source == cell(BUILD, "snapshot")
+    build = BUILD if snapshot else {cell(BUILD): BUILD, cell(GRAPH): GRAPH}[source]
+    on_compiled(source.encode())
+    dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
+    for _ in range(2):
+        offer = dispatch(callbacks, ["scene.propose", [], {}])
+        dispatch(callbacks, ["scene.perform", [offer["ticket"]], {}])
+        if snapshot:
+            dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
+        assert dispatch(callbacks, ["scene.components", [], {}])["status"] == "ready"
+    return "two moves\n"
+
+
+@unittest.skipUnless(find_spec("pyrualean"), "PyRUA-Lean source required")
+class Integrated(unittest.TestCase):
+    def test_program_budget_survives_prompt_projection(self):
+        from pyrualean.arms import ArmToolkit
+        from pyrualean.robotwin import RobotwinRobot
+        card = SimpleNamespace(robot="robotwin", max_env_steps=100, render=lambda: "Current task")
+        with tempfile.TemporaryDirectory() as tmp:
+            for count in (1, 3):
+                robot = RobotwinRobot(Backend(), primitives="no-vla")
+                factory = toolkit(ArmToolkit, Path(tmp)/"trace", mode="base")
+                tool = factory(robot, arm="program", workspace=Path(tmp), max_programs=count)
+                prompt = episode_prompt(tool, card, {}, budget_s=60)
+                self.assertIn("EXACTLY ONCE" if count == 1 else "at most 3 times", prompt)
+                self.assertTrue(prompt.endswith("Current task"))
+
+    def run_case(self, mode, blocked=False):
+        from pyrualean.arms import ArmToolkit
+        from pyrualean.robotwin import RobotwinRobot
+        backend = Backend()
+        robot = RobotwinRobot(backend, primitives="no-vla")
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            log = root / "trace"
+            factory = toolkit(ArmToolkit, log, mode=mode)
+            tool = factory(robot, arm="program", workspace=root/"current")
+            images = {}
+            for cam in robot.CAMERAS:
+                images[cam] = root / (cam+".png")
+                images[cam].write_bytes(backend.artifact(cam+"_rgb.png"))
+            card = SimpleNamespace(robot="robotwin", max_env_steps=100,
+                                   render=lambda: "# Synthetic card\nRead the target.")
+            prompt = episode_prompt(tool, card, images, budget_s=60)
+            self.assertTrue(prompt.endswith(card.render()))
+            self.assertEqual(prompt.count("s.reconstruct("), int(mode != "base"))
+            self.assertEqual("robo.move_to(" in prompt, mode == "base")
+            self.assertNotIn("world_map(", prompt)
+            if mode != "base":
+                self.assertIn("head", prompt)
+                self.assertIn("s.reconstruct", prompt)
+                self.assertEqual("Edit previousNodes" in prompt, mode == "graph")
+            self.assertEqual({s["name"] for s in tool.get_tools_spec()}, {"run_program","finish"})
+            if sys.platform != "linux":
+                stack.enter_context(patch("jsrua.backends.pyrua.program.execute", fixed_transport))
+                stack.enter_context(patch("jsrua.scene.live.javascript", fixture_engine))
+            if blocked:
+                stack.enter_context(patch("jsrua.scene.live.javascript", side_effect=RuntimeError))
+            code = cell(GRAPH if mode == "graph" else BUILD, mode)
+            result = tool.execute_tool("run_program", dict(code=code)).result
+            if blocked:
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(backend.sensor.calls, [])
+                return
+            if mode == "base":
+                self.assertEqual(result.get("stdout"), "one move\n", result)
+                self.assertNotIn("scene_update", result)
+                self.assertEqual(backend.sensor.calls, [[.01,0,.8]])
+                return
+            self.assertEqual(result.get("stdout"), "two moves\n", result)
+            self.assertEqual(tool._program_evidence["compiled"], code.encode())
+            self.assertEqual(result["env_steps"], 6)
+            self.assertEqual(result["scene_update"]["step"], 2)
+            self.assertEqual([r["kwargs"]["xyz"][0] for r in result["primitive_calls"]
+                              if r["tool"] == "move_to"], [.01,-.01])
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([r["step"] for r in rows if r["op"] == "js_build"], [0,1,2])
+            self.assertEqual([r["selected"] for r in rows if r["op"] == "js_decision"], [1,0])
+            ledger = [r.to_dict() for r in robot._ledger.records]
+            audit = audit_scene_actions(rows, ledger)
+            self.assertEqual([r["step"] for r in audit], [0,1])
+            self.assertTrue(all(r["complete"] for r in audit))
+            with self.assertRaises(ValueError):
+                audit_scene_actions([e for e in rows if e["op"] != "js_receipt"], ledger)
+            next(r for r in ledger if r["stateful"])["kwargs"]["xyz"][0] = 42
+            with self.assertRaises(ValueError):
+                audit_scene_actions(rows, ledger)
+
+    def test_program(self):
+        self.run_case("program")
+
+    def test_base(self):
+        self.run_case("base")
+
+    def test_snapshot(self):
+        self.run_case("snapshot")
+
+    def test_graph(self):
+        self.run_case("graph")
+
+    def test_failed_launch_never_calls_robot(self):
+        self.run_case("program", blocked=True)

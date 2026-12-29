@@ -81,3 +81,73 @@ def matched_replay(history, proposed, receipts, evaluate):
                     [step["forecast"].get(key), step["error"].get(key)]):
                 raise ValueError("inconsistent forecast evidence")
     return results
+
+
+def audit_scene_actions(events, ledger):
+    """Join host reviews to the full native ledger, never to truncated MCP feedback.
+
+    A changed primary preference says nothing about counterfactual task success.
+    A call without a complete transition is reported separately.
+    """
+    motions = iter(row for row in ledger if row["stateful"])
+    summary = []
+    prior = decision = active = None
+    revision = last = 0
+    for row in events:
+        op = row["op"]
+        if op == "js_build":
+            if active or row["revision"] != revision + 1:
+                raise ValueError("incomplete transition or revision gap")
+            revision = row["revision"]
+            prior = decision = None
+        elif op == "js_before_review":
+            prior = row
+        elif op == "js_decision":
+            if active or row["attempt"] <= last or row["revision"] != revision:
+                raise ValueError("out of order decision")
+            last = row["attempt"]
+            if row["checks"] is not None:
+                if (not prior or prior["attempt"] != last or prior["step"] != row["step"]
+                        or prior["revision"] != revision or prior["sources"] != row["sources"]
+                        or [v["selected"] for v in prior["votes"]] != row["initial"]
+                        or any(v["candidates"] != row["candidates"] for v in prior["votes"])):
+                    raise ValueError("unmatched review or changed menu")
+            prior, decision = None, row
+        elif op == "js_dispatch":
+            if (not decision or decision["abstain"] is not None or row["revision"] != revision
+                    or row["step"] != decision["step"] or row["attempt"] != last):
+                raise ValueError("unapproved dispatch")
+            i = decision["selected"]
+            cmd = decision["candidates"][i]
+            if (cmd != row["action"] or decision["forecasts"][i] != row["predicted"] or
+                    (len(set(decision["initial"])) > 1 and
+                     (not decision["checks"] or not decision["separating"] or
+                      any(not p["sites"] for p in decision["separating"]))) or
+                    any(v["tied"] or v["selected"] != i or v["candidates"] != decision["candidates"]
+                        for v in [decision, *decision["alternatives"]])):
+                raise ValueError("selection mismatch")
+            call = next(motions, None)
+            if (not call or not call["ok"] or call.get("error") or
+                    call["tool"] != cmd["action"] or
+                    call["kwargs"] != {k:v for k,v in cmd.items() if k != "action"}):
+                raise ValueError("native command mismatch")
+            active, decision = (decision, call, cmd), None
+        elif op == "js_receipt":
+            if not active or row["attempt"] != last or row["revision"] != revision:
+                raise ValueError("unmatched receipt")
+            offer, call, cmd = active
+            count = row["executed"]
+            requested = cmd.get("substeps", cmd.get("steps"))
+            if (type(count) != int or not 0 <= count <= requested or
+                    count != call["env_steps"] or count != row["delta"] or
+                    (row["complete"] and (row["step"] != offer["step"] + 1 or
+                     row["stop"] != "completed" or count != requested))):
+                raise ValueError("native step mismatch")
+            summary.append(dict(step=offer["step"], command=cmd, complete=row["complete"],
+                                executed=count, extra_views=offer["extra_views"],
+                                reviewed=offer["checks"] is not None,
+                                changed_primary=offer["initial"][0] != offer["selected"]))
+            active = None
+    if active or prior or next(motions, None) is not None:
+        raise ValueError("missing receipt or unaccounted motion")
+    return summary

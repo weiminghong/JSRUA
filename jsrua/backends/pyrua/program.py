@@ -7,14 +7,9 @@ from jsrua.runtime.program import execute
 from .contract import INLINE, read_guide
 
 
-ROBOT = ("state world_map depth image show sample_world_xyz move_to rotate_wrist "
-         "set_gripper release camera_meta query_world_map").split()
-SCENE = ("add discard check where surface reanchor lateral advance evidence align "
-         "preview_alignment point relation state checkpoint progress contact_view "
-         "cancel_contact world observe bind rebind decide recover options execute "
-         "stage plan carry_state place_on prepare pick approach route move close "
-         "program components propose perform").split()
-BUILDER = ("object", "part", "use", "relate", "prepare")
+SENSORS = ("state", "depth", "image", "show", "camera_meta")
+ROBOT = (*SENSORS, "move_to", "rotate_wrist", "set_gripper", "release")
+SCENE = ("reconstruct", "components", "propose", "perform")
 
 
 def data(value):
@@ -50,36 +45,19 @@ def camera_call(fn, /, *args, **kwargs):
 
 
 def capabilities(robo):
+    from jsrua.scene.live import LiveScene
     callbacks = {}
-    for prefix, obj, methods in (("robot.", robo, ROBOT),
-                                 ("scene.", getattr(robo, "scene", None), SCENE)):
+    scene = getattr(robo, "scene", None)
+    if scene is not None and not isinstance(scene, LiveScene):
+        raise ValueError("unrecognized scene adapter")
+    for prefix, obj, methods in (("robot.", robo, SENSORS if scene else ROBOT),
+                                 ("scene.", scene, SCENE)):
         for name in methods:
             fn = getattr(obj, name, None)
             if callable(fn):
                 check = camera_call if prefix == "robot." and name in {
-                    "image", "depth", "world_map", "show", "camera_meta",
-                    "sample_world_xyz", "query_world_map"} else invoke
+                    "image", "depth", "show", "camera_meta"} else invoke
                 callbacks[prefix + name] = partial(check, fn)
-    if "scene.program" in callbacks:
-        builders = {}
-
-        def start():
-            if len(builders) >= 16:
-                raise ValueError("builder budget")
-            key = len(builders)
-            builders[key] = robo.scene.program()
-            return key
-
-        def build(name, key, /, *args, **kwargs):
-            return invoke(getattr(builders[key], name), *args, **kwargs)
-
-        def compile_scene(key):
-            return data(robo.scene.compile(builders.pop(key)))
-
-        callbacks["scene.program"] = start
-        callbacks["scene.compile"] = compile_scene
-        for name in BUILDER:
-            callbacks["builder." + name] = partial(build, name)
     return callbacks
 
 
@@ -119,6 +97,8 @@ def isolated(original):
                     if raw != self._program_evidence["audited"]:
                         raise ValueError("source changed")
                     self._program_evidence["compiled"] = raw
+                if getattr(self.robo, "scene", None) is not getattr(self, "_scene", None):
+                    raise RuntimeError("episode adapter changed")
                 callbacks = capabilities(self.robo)
                 callbacks["robot.guide"] = partial(read_guide, self.workspace)
                 extra["stdout"] = execute(source, callbacks,

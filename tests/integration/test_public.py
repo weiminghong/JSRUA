@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-import jsrua.agent.session as authored
+import jsrua.scene.registration as authored
 import jsrua.memory.observations as memory9
 
 

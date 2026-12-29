@@ -52,14 +52,26 @@ class HistoryProbe:
 """
 
 
-GRAPH_PROBE = """    p=s.program()
-    item=p.use('patch')
-    p.prepare('stage',item,'left',height=.10)
-    assert s.compile(p)['ready']
-    assert 'stage' in s.components()['actions']
-    offer=s.propose('stage')
-    assert 'plan' in offer
-    result=s.perform(offer,allow_look=False,steps=3)
-    assert 'recipe' in result and result['primitive_requests']==0
+GRAPH_PROBE = """    s=robo.scene
+    source='''function build(frame) {
+        const root = new THREE.Group()
+        root.name = 'patch'
+        return {root,readout:{signal:frame.crops.crop.rgb[0][0][0]}}
+    }'''
+    policy='''function propose() {
+        return [0,1].map(val=>({arm:"left",action:"set_gripper",steps:1,val}))
+    }
+    function predict(h,a) { return {signal:h.measurements.at(-1).signal} }
+    function value(h,p) { return p.signal }'''
+    s.reconstruct(source,{'crop':['head',0,0,1,1]},policy)
+    assert 'patch' in s.components()['nodes']
+    offer=s.propose()
+    assert offer['abstain']=='tie' and 'ticket' not in offer
+    try:
+        s.perform('unissued')
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('unissued ticket accepted')
     print('scene program checked')
 """
