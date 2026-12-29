@@ -73,7 +73,10 @@ demonstrate motion, object identity or grasp. The host attaches no task labels.
 
 The host consumes a ticket before dispatch and rechecks the episode step,
 budget and command. The next observation can advance history only after a
-consistent full receipt. Snapshot mode discards the scene source after each
+consistent full receipt. For a Cartesian move, substeps caps the number of
+waypoints. Even a shorter native plan must reach the target and execute every
+planned waypoint. The action counter and native ledger must agree. Gripper
+steps remain exact. Snapshot mode discards the scene source after each
 build and needs resubmission. Source reuse in program mode does not preserve a
 mutable JS heap. Each invocation re-executes the build on bounded input.
 

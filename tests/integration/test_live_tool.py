@@ -50,7 +50,7 @@ class Backend:
             move = robot.move_to(**args)
             payload["log"] = dict(result=dict(plan_status="Success", final_dist_m=0.,
                                              final_eef_xyz=move.target_xyz, stop_reason="completed",
-                                             executed_steps=move.actions_used, waypoints=move.actions_used))
+                                             executed_steps=move.actions_used, waypoints=move.waypoints))
         elif name != "view_env_state":
             raise AssertionError("unexpected primitive")
         state = dict(robot_state={}, episode_status=dict(take_action_cnt=robot.used, step_lim=100))
@@ -111,10 +111,11 @@ class Integrated(unittest.TestCase):
                 self.assertIn("EXACTLY ONCE" if count == 1 else "at most 3 times", prompt)
                 self.assertTrue(prompt.endswith("Current task"))
 
-    def run_case(self, mode, blocked=False):
+    def run_case(self, mode, blocked=False, path_length=None):
         from pyrualean.arms import ArmToolkit
         from pyrualean.robotwin import RobotwinRobot
         backend = Backend()
+        backend.sensor.path_length = path_length
         robot = RobotwinRobot(backend, primitives="no-vla")
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
@@ -155,7 +156,7 @@ class Integrated(unittest.TestCase):
                 return
             self.assertEqual(result.get("stdout"), "two moves\n", result)
             self.assertEqual(tool._program_evidence["compiled"], code.encode())
-            self.assertEqual(result["env_steps"], 6)
+            self.assertEqual(result["env_steps"], 2 * (path_length or 3))
             self.assertEqual(result["scene_update"]["step"], 2)
             self.assertEqual([r["kwargs"]["xyz"][0] for r in result["primitive_calls"]
                               if r["tool"] == "move_to"], [.01,-.01])
@@ -166,6 +167,10 @@ class Integrated(unittest.TestCase):
             audit = audit_scene_actions(rows, ledger)
             self.assertEqual([r["step"] for r in audit], [0,1])
             self.assertTrue(all(r["complete"] for r in audit))
+            self.assertEqual([r["planned"] for r in audit], [path_length or 3]*2)
+            with self.assertRaises(ValueError):
+                audit_scene_actions([dict(e,waypoints=0) if e["op"]=="js_receipt" else e
+                                     for e in rows], ledger)
             with self.assertRaises(ValueError):
                 audit_scene_actions([e for e in rows if e["op"] != "js_receipt"], ledger)
             next(r for r in ledger if r["stateful"])["kwargs"]["xyz"][0] = 42
@@ -174,6 +179,9 @@ class Integrated(unittest.TestCase):
 
     def test_program(self):
         self.run_case("program")
+
+    def test_short_native_path_and_ledger(self):
+        self.run_case("program", path_length=2)
 
     def test_base(self):
         self.run_case("base")

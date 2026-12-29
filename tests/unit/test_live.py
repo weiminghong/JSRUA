@@ -75,6 +75,7 @@ class Move:
     arm: str
     target_xyz: list
     actions_used: int
+    waypoints: int
     reached: bool = True
     planned: bool = True
     stop_reason: str = "completed"
@@ -88,6 +89,7 @@ class Robot:
         self.calls, self.pixels = [], [3, 1, 3, 1, 3, 1]
         self.invalid = False
         self.partial = False
+        self.path_length = None
         self.ended = False
         self._backend = SimpleNamespace(env_steps=lambda: self.used)
         self._ledger = Ledger()
@@ -119,11 +121,12 @@ class Robot:
     def move_to(self, arm, xyz, substeps):
         self.calls.append(xyz)
         self.step += 1
-        used = substeps - int(self.partial)
+        planned = substeps if self.path_length is None else min(self.path_length, substeps)
+        used = planned - int(self.partial)
         self.used += used
         self._ledger.records.append(SimpleNamespace(stateful=True, tool="move_to", kwargs={"xyz":xyz},
                                                     ok=True, error=None, summary={}))
-        return Move(arm, xyz, used)
+        return Move(arm, xyz, used, planned)
 
     def set_gripper(self, **kwargs):
         raise AssertionError("unexpected action")
@@ -263,6 +266,14 @@ class Loop(unittest.TestCase):
         actual, = audit_scene_actions(self.log, [call])
         self.assertTrue(actual["changed_primary"])
         self.assertTrue(actual["reviewed"])
+        for change in (dict(separating=[]), dict(scores=[0,1]),
+                       dict(sources=["altered"]), dict(step=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                audit_scene_actions([dict(r, **change) if r["op"] == "js_decision" else r
+                                     for r in self.log], [call])
+        with self.assertRaises(ValueError):
+            audit_scene_actions([dict(r, votes=[dict(r["votes"][0], scores=[1,0]), r["votes"][1]])
+                                 if r["op"] == "js_before_review" else r for r in self.log], [call])
         self.assertEqual(self.scene.previous_review["step"], 0)
         self.assertEqual(self.robot.calls, [[-.01,0,.8]])
         self.scene.reconstruct(source, WINDOWS, POLICY, check_camera="left_wrist")
@@ -375,6 +386,19 @@ class Loop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 request()
         self.assertEqual(len(self.robot.calls),1)
+
+    def test_native_short_plan_is_complete_only_when_all_waypoints_execute(self):
+        self.robot.path_length = 2
+        self.build()
+        result = self.scene.perform(self.scene.propose()["ticket"])
+        self.assertEqual(result["scene"]["status"], "ready")
+        self.assertEqual(result["receipt"].actions_used, 2)
+        self.robot.partial = True
+        result = self.scene.perform(self.scene.propose()["ticket"])
+        self.assertEqual(result["scene"]["status"], "inspect_receipt")
+        self.assertEqual(result["receipt"].actions_used, 1)
+        with self.assertRaises(ValueError):
+            self.scene.propose()
 
     def test_stale_and_ended(self):
         self.build()

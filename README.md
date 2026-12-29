@@ -53,6 +53,14 @@ On Windows they replace the Linux transport with trusted fixtures. Production
 refuses to execute policies there. These checks cannot demonstrate autonomous
 model behavior, physical safety, task success or a representation advantage.
 
+To check action counts with the upstream RoboTwin primitives, point
+`RPENT_ROOT` at a trusted RPent checkout and include it in `PYTHONPATH`.
+Run `python -B -m unittest tests.integration.test_native_path`. This test drives
+the upstream path sampler, joint command loop and PyRUA ledger with a synthetic
+path planner and environment. It covers short paths, downsampling and early stops.
+On Windows the test loads the primitive module directly, substituting only the
+unused server and model imports. No external robot or model is called.
+
 The calibrated geometry library remains available for separate offline checks
 through `jsrua.scene.registration`. It requires the external resources in
 [THIRD_PARTY.md](THIRD_PARTY.md) and the additional packages in

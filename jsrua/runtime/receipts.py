@@ -6,6 +6,17 @@ A break ends an uninterrupted run, even if the next image looks identical.
 from collections.abc import Mapping
 
 
+def planned_count(command, waypoints):
+    """RPent downsamples long paths but never pads short ones. Jaw steps are exact."""
+    if command["action"] == "move_to":
+        if type(waypoints) is not int or not 0 <= waypoints <= command["substeps"]:
+            raise ValueError("missing or inconsistent waypoint count")
+        return waypoints
+    if command["action"] != "set_gripper" or waypoints is not None:
+        raise ValueError("unexpected primitive receipt")
+    return command["steps"]
+
+
 def execution_kind(command, receipt):
     """Classify one logged command. Incomplete evidence is never a full move."""
     if not isinstance(command, Mapping) or not isinstance(receipt, Mapping):
@@ -83,6 +94,19 @@ def matched_replay(history, proposed, receipts, evaluate):
     return results
 
 
+def _check_vote(vote, menu, step):
+    from jsrua.planning.choice import number
+    scores = vote["scores"]
+    if (vote["step"] != step or vote["candidates"] != menu or
+            not 2 <= len(menu) <= 4 or len(scores) != len(menu) or
+            len(vote["forecasts"]) != len(menu) or not all(map(number, scores))):
+        raise ValueError("inconsistent review inputs")
+    best = max(scores)
+    if (type(vote["selected"]) is not int or vote["selected"] != scores.index(best)
+            or vote["tied"] is not (scores.count(best) > 1)):
+        raise ValueError("inconsistent review ranking")
+
+
 def audit_scene_actions(events, ledger):
     """Join host reviews to the full native ledger, never to truncated MCP feedback.
 
@@ -93,25 +117,40 @@ def audit_scene_actions(events, ledger):
     summary = []
     prior = decision = active = None
     revision = last = 0
+    build = None
     for row in events:
         op = row["op"]
         if op == "js_build":
-            if active or row["revision"] != revision + 1:
+            if active or prior or row["revision"] != revision + 1:
                 raise ValueError("incomplete transition or revision gap")
-            revision = row["revision"]
+            revision, build = row["revision"], row
             prior = decision = None
         elif op == "js_before_review":
+            if prior or active:
+                raise ValueError("review without closing the previous choice")
             prior = row
         elif op == "js_decision":
-            if active or row["attempt"] <= last or row["revision"] != revision:
+            if (active or not build or row["attempt"] <= last or row["revision"] != revision
+                    or row["step"] != build["step"] or row["sources"] != build["sources"]
+                    or len(row["initial"]) != len(build["alternatives"]) + 1
+                    or len(row["initial"]) != len(row["alternatives"]) + 1
+                    or (prior is None) != (row["checks"] is None)):
                 raise ValueError("out of order decision")
             last = row["attempt"]
+            for vote in (row, *row["alternatives"]):
+                _check_vote(vote, row["candidates"], row["step"])
             if row["checks"] is not None:
+                from jsrua.perception.windows import separating_sites
+                for vote in prior["votes"]:
+                    _check_vote(vote, row["candidates"], row["step"])
                 if (not prior or prior["attempt"] != last or prior["step"] != row["step"]
                         or prior["revision"] != revision or prior["sources"] != row["sources"]
-                        or [v["selected"] for v in prior["votes"]] != row["initial"]
-                        or any(v["candidates"] != row["candidates"] for v in prior["votes"])):
+                        or len(row["checks"]) != len(row["initial"])
+                        or separating_sites(row["checks"], row["initial"]) != row["separating"]
+                        or [v["selected"] for v in prior["votes"]] != row["initial"]):
                     raise ValueError("unmatched review or changed menu")
+            elif row["initial"] != [v["selected"] for v in (row, *row["alternatives"])]:
+                raise ValueError("preference changed without a review")
             prior, decision = None, row
         elif op == "js_dispatch":
             if (not decision or decision["abstain"] is not None or row["revision"] != revision
@@ -123,7 +162,7 @@ def audit_scene_actions(events, ledger):
                     (len(set(decision["initial"])) > 1 and
                      (not decision["checks"] or not decision["separating"] or
                       any(not p["sites"] for p in decision["separating"]))) or
-                    any(v["tied"] or v["selected"] != i or v["candidates"] != decision["candidates"]
+                    any(v["tied"] or v["selected"] != i
                         for v in [decision, *decision["alternatives"]])):
                 raise ValueError("selection mismatch")
             call = next(motions, None)
@@ -137,14 +176,15 @@ def audit_scene_actions(events, ledger):
                 raise ValueError("unmatched receipt")
             offer, call, cmd = active
             count = row["executed"]
-            requested = cmd.get("substeps", cmd.get("steps"))
+            requested = planned_count(cmd, row["waypoints"])
             if (type(count) != int or not 0 <= count <= requested or
+                    type(row["delta"]) is not int or type(call["env_steps"]) is not int or
                     count != call["env_steps"] or count != row["delta"] or
-                    (row["complete"] and (row["step"] != offer["step"] + 1 or
+                    (row["complete"] and (not count or row["step"] != offer["step"] + 1 or
                      row["stop"] != "completed" or count != requested))):
                 raise ValueError("native step mismatch")
             summary.append(dict(step=offer["step"], command=cmd, complete=row["complete"],
-                                executed=count, extra_views=offer["extra_views"],
+                                planned=requested, executed=count, extra_views=offer["extra_views"],
                                 reviewed=offer["checks"] is not None,
                                 changed_primary=offer["initial"][0] != offer["selected"]))
             active = None

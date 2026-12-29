@@ -12,6 +12,7 @@ from jsrua.perception.windows import (
 from jsrua.planning.choice import ReviewRule, compare_scenes, number
 from jsrua.runtime.feedback import History
 from jsrua.runtime.javascript import javascript
+from jsrua.runtime.receipts import planned_count
 
 
 def source_id(text):
@@ -263,9 +264,12 @@ class LiveScene:
                       action=action, predicted=decision.forecasts[decision.selected]))
         receipt = dispatch_choice(self.robot, decision)
         after = self.robot.state()
+        waypoints = getattr(receipt, "waypoints", None)
+        planned = planned_count(action, waypoints)
         complete = (after.step == decision.step + 1 and receipt.arm == action["arm"]
-                    and receipt.stop_reason == "completed" and receipt.actions_used == requested
-                    and after.take_action_cnt - state.take_action_cnt == requested
+                    and type(receipt.actions_used) is int and 0 < receipt.actions_used == planned
+                    and receipt.stop_reason == "completed"
+                    and after.take_action_cnt - state.take_action_cnt == planned
                     and not (after.terminated or after.truncated or receipt.terminated or receipt.truncated))
         if action["action"] == "move_to":
             complete = complete and receipt.planned and receipt.reached and list(receipt.target_xyz) == action["xyz"]
@@ -273,7 +277,7 @@ class LiveScene:
             complete = complete and receipt.target == action["val"]
         self.log(dict(op="js_receipt", attempt=self.attempt, step=after.step, complete=complete,
                       revision=self.revision, delta=after.take_action_cnt-state.take_action_cnt,
-                      executed=receipt.actions_used, stop=receipt.stop_reason))
+                      waypoints=waypoints, executed=receipt.actions_used, stop=receipt.stop_reason))
         if complete:
             self.previous_review = (dict(step=decision.step, views=self.checks)
                                     if self.checks is not None else None)
