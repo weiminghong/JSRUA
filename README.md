@@ -57,7 +57,8 @@ To check action counts with the upstream RoboTwin primitives, point
 `RPENT_ROOT` at a trusted RPent checkout and include it in `PYTHONPATH`.
 Run `python -B -m unittest tests.integration.test_native_path`. This test drives
 the upstream path sampler, joint command loop and PyRUA ledger with a synthetic
-path planner and environment. It covers short paths, downsampling and early stops.
+path planner and environment. It checks short paths, downsampling, failed plans,
+gripper interpolation and early stops during both movement and closure.
 On Windows the test loads the primitive module directly, substituting only the
 unused server and model imports. No external robot or model is called.
 
