@@ -101,6 +101,12 @@ def _check_vote(vote, menu, step):
             not 2 <= len(menu) <= 4 or len(scores) != len(menu) or
             len(vote["forecasts"]) != len(menu) or not all(map(number, scores))):
         raise ValueError("inconsistent review inputs")
+    pref = vote.get("preference")
+    if pref is not None:
+        if (len(pref) != len(menu) or not all(map(number,pref)) or len(set(scores)) != 1
+                or any(p != vote["forecasts"][0] for p in vote["forecasts"])):
+            raise ValueError("invalid tie resolution")
+        scores = pref
     best = max(scores)
     if (type(vote["selected"]) is not int or vote["selected"] != scores.index(best)
             or vote["tied"] is not (scores.count(best) > 1)):
@@ -117,12 +123,26 @@ def audit_scene_actions(events, ledger):
     summary = []
     prior = decision = active = None
     revision = last = 0
-    build = None
+    build = expected = stop = None
     for row in events:
         op = row["op"]
         if op == "js_build":
             if active or prior or row["revision"] != revision + 1:
                 raise ValueError("incomplete transition or revision gap")
+            if expected is not None and build["sources"][0] == row["sources"][0]:
+                from jsrua.scene.live import prediction_error
+                step, action, predicted = expected
+                state = row["record"]["state"]
+                before = build["record"]["state"]["effects"]
+                actual = state["effects"]
+                error = prediction_error(actual, predicted)
+                transition = dict(step=step, before=before, predicted=predicted,
+                                  observed=actual, error=error, change=prediction_error(actual, before))
+                if (step != row["step"] or row["record"]["idx"] != step
+                        or row["record"]["action"] != action or row["error"] != error
+                        or state["forecast_error"] != error or state["last_transition"] != transition):
+                    raise ValueError("forecast observation mismatch")
+            expected = stop = None
             revision, build = row["revision"], row
             prior = decision = None
         elif op == "js_before_review":
@@ -158,6 +178,14 @@ def audit_scene_actions(events, ledger):
                 raise ValueError("unapproved dispatch")
             i = decision["selected"]
             cmd = decision["candidates"][i]
+            if "effects" in build["record"]["state"]:
+                from jsrua.planning.choice import command_echo
+                observed = build["record"]["state"]["effects"]
+                for vote in (decision, *decision["alternatives"]):
+                    if (command_echo(vote["candidates"], vote["forecasts"]) or
+                            any(v is None or observed.get(k) is None
+                                for p in vote["forecasts"] for k,v in p.items())):
+                        raise ValueError("unverified forecast")
             if (cmd != row["action"] or decision["forecasts"][i] != row["predicted"] or
                     (len(set(decision["initial"])) > 1 and
                      (not decision["checks"] or not decision["separating"] or
@@ -175,6 +203,11 @@ def audit_scene_actions(events, ledger):
             if not active or row["attempt"] != last or row["revision"] != revision:
                 raise ValueError("unmatched receipt")
             offer, call, cmd = active
+            if "effects" in build["record"]["state"]:
+                if row["complete"]:
+                    expected = (row["step"], cmd, offer["forecasts"][offer["selected"]])
+                elif row["executed"] > 0:
+                    stop = (last, row["step"])
             count = row["executed"]
             requested = planned_count(cmd, row["waypoints"])
             if (type(count) != int or not 0 <= count <= requested or
@@ -188,6 +221,10 @@ def audit_scene_actions(events, ledger):
                                 reviewed=offer["checks"] is not None,
                                 changed_primary=offer["initial"][0] != offer["selected"]))
             active = None
+        elif op == "js_stop_observation":
+            if stop != (row["attempt"], row["step"]):
+                raise ValueError("unmatched stop observation")
+            stop = None
     if active or prior or next(motions, None) is not None:
         raise ValueError("missing receipt or unaccounted motion")
     return summary

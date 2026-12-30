@@ -58,8 +58,7 @@ def current_branch(history, candidate, crops, forecast):
     nodes, values = candidate["nodes"], candidate["readout"]
     if nodes.keys() != primary.keys() or values.keys() != history.observations[-1].keys():
         raise ValueError("competing scenes require aligned identities and readouts")
-    state = dict(row["state"], nodes=nodes, evidence=evidence(nodes, crops),
-                 forecast_error=prediction_error(values, forecast))
+    state = dict(row["state"], nodes=nodes, evidence=evidence(nodes, crops))
     return History((*history.observations[:-1], values),
                    (*history.records[:-1], dict(row, state=state)))
 
@@ -67,6 +66,15 @@ def current_branch(history, candidate, crops, forecast):
 def prediction_error(values, forecast):
     return {k: (values[k] - v if number(values.get(k)) and number(v) else None)
             for k, v in (forecast or {}).items()}
+
+
+def observe(run, crops):
+    # The JS worker creates a new context. Never send command, memory or arm state.
+    values = run("observe", crops)
+    if (type(values) is not dict or not 1 <= len(values) <= 6 or
+            any(not NAME.fullmatch(k) or not (v is None or number(v)) for k,v in values.items())):
+        raise ValueError("observe must return 1-6 scalar effects")
+    return values
 
 
 def with_check(history, views):
@@ -95,10 +103,13 @@ class LiveScene:
         self.branches = ()
         self.checks = None
         self.previous_review = None
+        self.stage = None
+        self.comparison = None
 
     def begin(self):
         self.paused = False
         self.pending = None
+        self.stage = None
 
     def _state(self):
         state = self.robot.state()
@@ -121,11 +132,14 @@ class LiveScene:
             seed = {} if memory is None else deepcopy(memory)
             if type(seed) != dict or len(json.dumps(seed, allow_nan=False)) > 8192:
                 raise ValueError("invalid seed")
-            self.history, self.nodes, self.incoming = None, {}, None
-            self.forecast = self.origin = None
-            self.previous_review = None
+            if not self.identity or identity[0] != self.identity[0]:
+                self.history, self.nodes, self.incoming = None, {}, None
+                self.forecast = self.origin = self.previous_review = None
+            elif self.origin is not None:
+                self.origin = (self.origin[0], seed, *self.origin[2:])
             self.memory = seed
         self.identity = identity
+        self.stage = "crop specification or pixel budget"
         self.windows = deepcopy(check_windows(windows, check_camera))
         self.check_camera = check_camera
         self.source, self.policy = source, policy
@@ -135,6 +149,7 @@ class LiveScene:
     def _refresh(self, state):
         started = perf_counter()
         self.ready, self.pending, self.status = False, None, "needs_build"
+        self.stage = "crop coordinates or camera"
         frame = capture(self.robot, state, self.windows)
         # A same-frame edit replaces an observation, never advances the estimator twice.
         origin = (state.step, self.memory, self.nodes, self.incoming, self.forecast)
@@ -144,7 +159,11 @@ class LiveScene:
         frame["action"] = incoming
         frame["previousReview"] = self.previous_review
         kind = "graph" if self.mode == "graph" else "scene"
+        self.stage = "source compilation or observe(crops)"
         with javascript(self.source, kind) as run:
+            effects = observe(run, frame["crops"])
+            frame["effects"] = effects
+            self.stage = "build, component fields or readout"
             result = run("build", frame, memory, nodes)
         if self.mode == "snapshot":
             self.source = None
@@ -152,7 +171,7 @@ class LiveScene:
         windows = check_windows(result.get("windows", self.windows), self.check_camera)
         views = evidence(result["nodes"], frame["crops"])
         values = result["readout"]
-        public = dict(arms=frame["arms"], nodes=result["nodes"], evidence=views)
+        public = dict(arms=frame["arms"], nodes=result["nodes"], evidence=views, effects=effects)
         record = dict(idx=state.step, state=public, action=incoming)
         past, rows = (), ()
         if self.history:
@@ -162,7 +181,12 @@ class LiveScene:
                 past, rows = self.history.observations[:-1], self.history.records[:-1]
             elif state.step == prev["idx"] + 1 and incoming is not None:
                 past, rows = self.history.observations[-3:], self.history.records[-3:]
-        error = prediction_error(values, forecast if incoming and past else None)
+        error = prediction_error(effects, forecast if incoming and past else None)
+        if incoming and past and forecast and (not self.comparison or self.comparison["step"] != state.step):
+            before = rows[-1]["state"]["effects"]
+            self.comparison = dict(step=state.step, before=before, predicted=forecast, observed=effects,
+                                   error=error, change=prediction_error(effects, before))
+        public["last_transition"] = self.comparison
         public["forecast_error"] = error
         history = History((*past, values), (*rows, record))
         branches = [current_branch(history, candidate, frame["crops"], forecast)
@@ -179,16 +203,18 @@ class LiveScene:
         self.windows, self.nodes, self.memory = windows, result["nodes"], result["memory"]
         self.last_error, self.incoming, self.forecast = error, None, None
         self.ready, self.status = True, "ready"
+        self.stage = None
 
     def summary(self):
         return dict(mode=self.mode, revision=self.revision, status=self.status,
                     extra_views=self.queries,
                     step=self.history.records[-1]["idx"] if self.ready else None,
-                    error=self.last_error if self.ready else None)
+                    error=self.last_error if self.ready else None,
+                    last_transition=self.comparison, check=self.stage)
 
     def components(self):
         self._current()
-        return deepcopy(dict(**self.summary(), **self.history.records[-1]["state"],
+        return deepcopy(dict(self.summary(), **self.history.records[-1]["state"],
                              readout=self.history.observations[-1], windows=self.windows,
                              checks=self.checks, alternatives=[
                                  dict(**b.records[-1]["state"], readout=b.observations[-1])
@@ -211,6 +237,7 @@ class LiveScene:
         self.pending = None
         self._current()
         self.attempt += 1
+        self.stage = "policy functions, distinct candidates or forecast keys in observe"
         with javascript(self.policy, "policy") as evaluate:
             votes, reason = compare_scenes(self.branches, evaluate)
         initial = [d.selected for d in votes]
@@ -233,8 +260,10 @@ class LiveScene:
             elif reason == "disagreement":
                 reason = "indistinguishable"
         decision = votes[0]
+        self.stage = reason
         result = dict(**asdict(decision), revision=self.revision, abstain=reason,
                       initial=initial, checks=self.checks if queried else None, separating=pairs,
+                      basis="preference" if decision.preference is not None else "forecast",
                       alternatives=[asdict(d) for d in votes[1:]])
         finished = perf_counter()
         self.log(dict(op="js_decision", sources=self.identity, attempt=self.attempt,
@@ -278,6 +307,7 @@ class LiveScene:
         self.log(dict(op="js_receipt", attempt=self.attempt, step=after.step, complete=complete,
                       revision=self.revision, delta=after.take_action_cnt-state.take_action_cnt,
                       waypoints=waypoints, executed=receipt.actions_used, stop=receipt.stop_reason))
+        stopped = None
         if complete:
             self.previous_review = (dict(step=decision.step, views=self.checks)
                                     if self.checks is not None else None)
@@ -289,7 +319,21 @@ class LiveScene:
                 self.status = "needs_build"
             self.paused = False
         else:
+            self.comparison = None
+            if (after.step == state.step + 1 and not (after.terminated or after.truncated)
+                    and receipt.actions_used > 0 and self.source is not None):
+                # Observe the actual stop, without turning a partial move into a
+                # successful transition or issuing another command on this ticket.
+                try:
+                    crops = capture(self.robot, after, self.windows)["crops"]
+                    with javascript(self.source, "graph" if self.mode == "graph" else "scene") as run:
+                        stopped = observe(run, crops)
+                except Exception:
+                    stopped = None
+                self.log(dict(op="js_stop_observation", attempt=self.attempt,
+                              step=after.step, observed=stopped))
+                self.stage = "inspect incomplete motion and reconstruct in a new program"
             self.history, self.memory, self.nodes = None, {}, {}
             self.origin = self.forecast = self.incoming = None
             self.previous_review = None
-        return dict(scene=self.summary(), receipt=receipt)
+        return dict(scene=self.summary(), receipt=receipt, stopped=stopped)

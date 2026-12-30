@@ -21,6 +21,10 @@ grasp. The commands target a simulator.
 - `windows` maps short names to `[camera,row,column,height,width]`. Use head,
   left_wrist or right_wrist. Up to eight crops and 8192 total pixels. Reserve
   the name `check`. A check camera is excluded from all build crops.
+- Define `observe(crops)` in the scene source. It receives only camera crops
+  in a fresh context and returns 1–6 named scalar visual measurements of the
+  object or interaction. Use null for unknowns. The host repeats the same
+  measurement after motion and passes the result to build as `frame.effects`.
 - `build(frame,memory,previousNodes)` receives the current step, actual arm
   poses and gripper commands, incoming command if known and named crops. Each
   crop has RGB bytes, optical-axis depth in metres or null, origin rc, camera
@@ -40,10 +44,13 @@ grasp. The commands target a simulator.
 - The graph condition returns `nodes` in place of root. Each node has
   `{parent,matrix,bounds,site}` where parent and bounds can be null.
   It can edit previousNodes and run arbitrary JS with the same math functions.
+  A detached Object3D, a world xyz array or a record with xyz in place of
+  matrix is normalized to the same format. Nested Object3D trees are rejected.
 - Readouts are 1–24 named scalar estimates or null. Memory is a JSON object
   bounded to 8192 serialized characters. Optional windows apply to the next
   observation. Rebuilding the same step starts from the pre-frame memory.
-  Changing the build source or supplying a new memory seed starts a new history.
+  Changing the scene source starts a new history. A new seed replaces memory
+  without dropping the measured history for unchanged source.
 - Up to two alternatives may supply matching nodes or roots and readouts.
   They must use the same component IDs and readout names. They share the
   factual prefix and never advance it. Only the primary build can write memory.
@@ -59,9 +66,19 @@ stage can inspect the additional interpretations as an array of {readout,state}.
 Propose 2–4 distinct commands. Allowed forms are `move_to` with arm, xyz,
 optional quat and substeps, and `set_gripper` with arm, val and steps. Use world
 EEF coordinates in metres, quaternion wxyz and 1–50 native steps. A gripper
-command of 0 closes and 1 opens. Forecast a common subset of 1–6 readout
-fields for every candidate. Higher finite utility wins. Equal predictions
-share a score. Missing forecast inputs, ties or disagreement withhold a ticket.
+command of 0 closes and 1 opens. Forecast the next values of a common subset
+of keys from `h.effects`, the observer history. Higher finite utility wins.
+Identical forecasts share a score. Only when all predictions are identical
+may `prefer(h,a)` rank commands separately. Such choices are logged as
+preference. Missing evidence, unresolved ties, exact varying command copies
+and disagreement withhold a ticket. A transformed command or constant observer
+can still be uninformative. Compare predictions with persistence and inspect
+the actual images before claiming object tracking or contact.
+
+The latest `state.last_transition` contains its step, before, predicted,
+observed, error and change. Only the dispatched candidate gets measured.
+An interrupted move may return a separate stopped observation. It consumes
+the ticket and requires a new program. No intermediate servo feedback is implied.
 
 By default, a strict disagreement triggers an optional reserved camera query
 at the same time index. Each pair with different preferred commands needs

@@ -57,9 +57,42 @@ function extract(scene, graph) {
     return primary
 }
 
+function component(object, parent) {
+    let bounds = null
+    if (object.isMesh) {
+        object.geometry.computeBoundingBox()
+        const box = object.geometry.boundingBox
+        bounds = [box.min.toArray(), box.max.toArray()]
+    }
+    return {parent, matrix: object.matrixWorld.toArray(), bounds,
+            site: object.userData.site === true || object.site === true}
+}
+
+function graphNode(node) {
+    // A standalone transform is a value. Trees belong to the program condition.
+    if (node instanceof THREE.Object3D) {
+        if (node.parent || node.children.length) throw Error("expected detached node")
+        node.updateMatrixWorld(true)
+        return component(node, null)
+    }
+    if (Array.isArray(node)) node = {xyz:node}
+    const {parent=null, site=false, bounds=null, xyz, matrix, ...extra} = node
+    if (Object.keys(extra).length || (matrix === undefined) === (xyz === undefined))
+        throw Error("expected xyz or matrix")
+    if (matrix !== undefined) return {parent,site,bounds,matrix}
+    if (!Array.isArray(xyz) || xyz.length !== 3 || !xyz.every(Number.isFinite))
+        throw Error("invalid xyz")
+    return {parent,site,bounds,matrix:new THREE.Matrix4().makeTranslation(...xyz).toArray()}
+}
+
 function components(scene, graph) {
     const { root, nodes, readout, memory = {}, windows } = scene
-    if (graph) return { nodes, readout, memory, windows }
+    if (graph) {
+        if (!nodes || Array.isArray(nodes)) throw Error("expected node dictionary")
+        const out = Object.create(null)
+        for (const [key, node] of Object.entries(nodes)) out[key] = graphNode(node)
+        return {nodes:out, readout, memory, windows}
+    }
     if (!(root instanceof THREE.Object3D)) throw Error("expected Three.js root")
     root.updateMatrixWorld(true)
     const out = Object.create(null)
@@ -69,16 +102,7 @@ function components(scene, graph) {
         const id = object.name
         if (id) {
             if (id in out) throw Error("duplicate component")
-            let bounds = null
-            if (object.isMesh) {
-                const geometry = object.geometry
-                geometry.computeBoundingBox()
-                bounds = [geometry.boundingBox.min.toArray(), geometry.boundingBox.max.toArray()]
-            }
-            out[id] = {
-                parent, matrix: object.matrixWorld.toArray(), bounds,
-                site: object.userData.site === true
-            }
+            out[id] = component(object, parent)
         }
         for (const child of object.children) visit(child, id || parent)
     }

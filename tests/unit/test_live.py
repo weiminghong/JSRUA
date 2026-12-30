@@ -20,7 +20,14 @@ from jsrua.scene.live import LiveScene
 
 WINDOWS = {"view": ["head", 1, 1, 3, 3]}
 # An arbitrary track in an artificial 5x5 image, no task labels or simulator state.
-BUILD = """
+OBSERVER = """
+function observe(crops) {
+    const c=crops.view
+    const p=unproject(c,1,c.rgb[1].findIndex(p=>p[0]>100))
+    return {delta:p ? 2*p.x : null}
+}
+"""
+BUILD = OBSERVER + """
 function build(frame, memory) {
     const crop = frame.crops.view
     const col = crop.rgb[1].findIndex(p => p[0] > 100)
@@ -36,7 +43,7 @@ function build(frame, memory) {
     return {root, memory:{x:pos?.x ?? null}, readout:{delta}}
 }
 """
-GRAPH = """
+GRAPH = OBSERVER + """
 function build(frame, memory, nodes) {
     const view = frame.crops.view
     const col = view.rgb[1].findIndex(p => p[0] > 100)
@@ -195,6 +202,67 @@ class Loop(unittest.TestCase):
                 s.perform(s.propose()["ticket"])
         self.assertEqual(self.robot.calls, graph.robot.calls)
 
+    def test_graph_normalizes_flat_transforms_before_three_serialization(self):
+        graph = LiveScene(Robot(), self.log.append, "graph")
+        source = GRAPH.replace("const b =", """
+            const part = new THREE.Object3D()
+            part.position.copy(pos)
+            part.userData.site = true
+            nodes.part = part
+            nodes.point = pos.toArray()
+            nodes.child = {xyz:pos.toArray(),parent:'bar'}
+            const b =""")
+        nodes = graph.reconstruct(source, WINDOWS, POLICY)["nodes"]
+        for key in ("part", "point", "child"):
+            self.assertEqual(nodes[key]["matrix"], nodes["bar"]["matrix"])
+        self.assertTrue(nodes["part"]["site"])
+        self.assertEqual(nodes["child"]["parent"], "bar")
+        with self.assertRaises(Exception) as error:
+            graph.reconstruct(source.replace("part.position", "part.add(new THREE.Group());part.position"),
+                              WINDOWS, POLICY)
+        self.assertIn("detached node", str(error.exception))
+
+    def test_effects_are_camera_only_and_survive_reseeding(self):
+        source = BUILD.replace("const c=crops.view", """
+            if (arguments.length !== 1 || Object.keys(crops).join() !== 'view') throw Error()
+            const c=crops.view""")
+        self.build(source)
+        result = self.scene.perform(self.scene.propose()["ticket"])
+        state = self.scene.reconstruct(source, WINDOWS, POLICY, memory={"x":.1})
+        self.assertEqual(len(self.scene.history.records), 2)
+        transition = state["last_transition"]
+        self.assertEqual(transition, result["scene"]["last_transition"])
+        self.assertAlmostEqual(transition["change"]["delta"], -.04)
+        self.assertAlmostEqual(transition["observed"]["delta"], -.02)
+        self.assertAlmostEqual(transition["error"]["delta"], -.02)
+
+    def test_no_command_echo_or_unmeasured_forecast(self):
+        self.build(policy=POLICY.replace("h.measurements.at(-1).delta - ", ""))
+        self.assertEqual(self.scene.propose()["abstain"], "command_echo")
+        self.build(policy=POLICY.replace("delta:", "proxy:"))
+        with self.assertRaisesRegex(ValueError, "outside measured"):
+            self.scene.propose()
+        self.assertFalse(self.robot.calls)
+
+    def test_equal_effect_preference_is_separate_and_logged(self):
+        policy = POLICY.replace("h.measurements.at(-1).delta - a.xyz[0]", "h.effects.at(-1).delta")
+        self.build(policy=policy)
+        self.assertNotIn("ticket", self.scene.propose())
+        self.build(policy=policy + "function prefer(h,a){return a.xyz[0]}")
+        offer = self.scene.propose()
+        self.assertEqual(offer["basis"], "preference")
+        self.assertEqual(offer["scores"][0], offer["scores"][1])
+        self.assertEqual(offer["selected"], 1)
+        self.scene.perform(offer["ticket"])
+        call = dict(stateful=True, tool="move_to", ok=True, env_steps=3,
+                    kwargs=dict(arm="left", xyz=[.01,0,.8], substeps=3))
+        audit_scene_actions(self.log, [call])
+        with self.assertRaisesRegex(ValueError, "observation mismatch"):
+            audit_scene_actions([*self.log[:-1],dict(self.log[-1],error={})], [call])
+        with self.assertRaisesRegex(ValueError, "ranking"):
+            audit_scene_actions([dict(r,preference=[3,1]) if r.get("basis")=="preference"
+                                 else r for r in self.log], [call])
+
     def test_freeze_measurement_preserves_candidates_and_does_not_move(self):
         self.build()
         self.scene.perform(self.scene.propose()["ticket"])
@@ -308,6 +376,7 @@ class Loop(unittest.TestCase):
 
     def test_triangulation_uses_only_matched_pixels(self):
         source = """
+        function observe(crops) {return {error:crops.view.depth[1][1]}}
         function build(f) {
             const [a,b] = [f.crops.view, f.crops.other]
             const fit = fitSite([[a,1,1],[b,1,0]])
@@ -382,6 +451,8 @@ class Loop(unittest.TestCase):
         offer = self.scene.propose()
         actual = self.scene.perform(offer["ticket"])
         self.assertEqual(actual["scene"]["status"], "inspect_receipt")
+        self.assertAlmostEqual(actual["stopped"]["delta"], -.02)
+        self.assertIsNone(actual["scene"]["last_transition"])
         for request in (lambda:self.scene.perform(offer["ticket"]), self.scene.propose, self.build):
             with self.assertRaises(ValueError):
                 request()

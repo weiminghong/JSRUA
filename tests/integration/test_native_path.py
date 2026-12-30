@@ -20,7 +20,7 @@ GRIP = """
 function propose(h) {
     return [0,1].map(val => ({action:'set_gripper',arm:'left',val,steps:3}))
 }
-function predict(h,a) { return {delta:a.val} }
+function predict(h,a) { return {delta:h.effects.at(-1).delta*(1+a.val)} }
 function value(h,p) { return -p.delta }
 """
 

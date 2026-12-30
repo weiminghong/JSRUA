@@ -71,8 +71,10 @@ def command(action):
 def context(history, mode):
     """Two lossless access paths to the same episode-local record."""
     if mode == "program":
-        return {"measurements": list(history.observations),
-                "records": list(history.records)}
+        data = {"measurements": list(history.observations), "records": list(history.records)}
+        if "effects" in history.records[-1]["state"]:
+            data["effects"] = [r["state"]["effects"] for r in history.records]
+        return data
     if mode != "graph":
         raise ValueError("unknown representation")
     graph = history.graph()
@@ -95,10 +97,22 @@ class Decision:
     selected: int
     tied: bool
     without: dict
+    preference: tuple | None = None
 
     @property
     def action(self):
         return deepcopy(self.candidates[self.selected])
+
+
+def command_echo(actions, forecasts):
+    """Detect an exact varying command projection, regardless of output field names."""
+    columns = [tuple(p[k] for p in forecasts) for k in forecasts[0]]
+    varying = [v for v in columns if len(set(v)) > 1]
+    if not varying:
+        return False
+    targets = [tuple(a["xyz"][i] if "xyz" in a else a["val"] for a in actions)
+               for i in range(3)]
+    return any(v in targets for v in varying)
 
 
 def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
@@ -116,7 +130,8 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
     actions = tuple(map(command, proposals))
     if any(a in actions[:i] for i, a in enumerate(actions)):
         raise ValueError("duplicate action")
-    current = history.observations[-1]
+    effects = history.records[-1]["state"].get("effects")
+    current = effects if effects is not None else history.observations[-1]
     predictions = tuple(call("predict", a) for a in actions)
     for p in predictions:
         if type(p) is not dict or not 1 <= len(p) <= 6 or not set(p) <= set(current):
@@ -142,6 +157,15 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         return values, values.index(best), values.count(best) > 1
 
     scores, winner, tied = rank(predictions)
+    preference = None
+    # Do not invent object motion just to distinguish alternative approaches.
+    # A separate geometric preference is eligible only for identical forecasts.
+    if effects is not None and all(p == predictions[0] for p in predictions):
+        values = tuple(call("prefer", a) for a in actions)
+        if all(map(number, values)):
+            preference = values
+            best = max(values)
+            winner, tied = values.index(best), values.count(best) > 1
     # Replace one varying readout with its measured value in every branch.
     # A tie is recorded separately from a strict change of preference.
     without = {}
@@ -152,7 +176,7 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         values, pick, draw = rank(alt)
         without[key] = dict(scores=values, selected=pick, tied=draw)
     return Decision(history.records[-1]["idx"], actions, predictions, scores,
-                    winner, tied, without)
+                    winner, tied, without, preference)
 
 
 def readout_effect(history, recorded, evaluate):
@@ -201,9 +225,12 @@ def compare_scenes(histories, evaluate, *, candidates=None):
         if decisions and d.forecasts[0].keys() != decisions[0].forecasts[0].keys():
             raise ValueError("incomparable scene predictions")
         decisions.append(d)
-    if any(h.observations[-1].get(k) is None or any(p[k] is None for p in d.forecasts)
+    if any(h.records[-1]["state"].get("effects",h.observations[-1]).get(k) is None
+           or any(p[k] is None for p in d.forecasts)
            for h, d in zip(histories, decisions) for k in d.forecasts[0]):
         return decisions, "missing"
+    if any(command_echo(d.candidates, d.forecasts) for d in decisions):
+        return decisions, "command_echo"
     if any(d.tied for d in decisions):
         return decisions, "tie"
     if len({d.selected for d in decisions}) != 1:

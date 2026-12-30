@@ -32,7 +32,8 @@ def bootstrap():
 class Engine:
     """Worker internal. Only trusted, locally compiled bytecode is deserialized."""
     def __init__(self, library, source, kind):
-        names = {"scene": "build", "graph": "build", "policy": "propose,predict,value"}[kind]
+        names = ("propose,predict,value,prefer:typeof prefer==='function'?prefer:()=>null"
+                 if kind == "policy" else "build,observe:typeof observe==='function'?observe:()=>null")
         self.library = library
         self.kind = kind
         self.code = context().compile(
@@ -41,9 +42,11 @@ class Engine:
 
     def __call__(self, name, *args):
         if self.kind == "policy":
-            if name not in ("propose", "predict", "value"):
+            if name not in ("propose", "predict", "value", "prefer"):
                 raise ValueError("stage")
             expr = "policy." + name + "(...input)"
+        elif name == "observe":
+            expr = "policy.observe(input[0])"
         else:
             if name != "build":
                 raise ValueError("stage")

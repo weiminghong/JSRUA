@@ -53,7 +53,8 @@ class HistoryProbe:
 
 
 GRAPH_PROBE = """    s=robo.scene
-    source='''function build(frame) {
+    source='''function observe(crops) { return {signal:crops.crop.rgb[0][0][0]} }
+    function build(frame) {
         const root = new THREE.Group()
         root.name = 'patch'
         return {root,readout:{signal:frame.crops.crop.rgb[0][0][0]}}

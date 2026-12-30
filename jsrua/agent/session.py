@@ -15,8 +15,10 @@ _BUILD = {
     "program": """Construct a THREE.Object3D hierarchy freely. Optionally mark a visible
 surface origin with object.userData.site=true for a depth comparison.
 Return {root,readout,memory,windows}. Only root and readout are required.""",
-    "graph": """Edit previousNodes directly or create a named dictionary of nodes.
-Set node.site=true for a surface origin to compare with current depth.
+    "graph": """Edit previousNodes or return a flat dictionary, e.g. nodes={part:{xyz:[x,y,z],site:true}}.
+Each named value can be [x,y,z], a detached THREE.Object3D or a plain record
+with xyz OR matrix (16 numbers, world column-major), optional parent, bounds, site.
+Replace the old record to switch between matrix and xyz. No nested trees.
 Return {nodes,readout,memory,windows}. Only nodes and readout are required.""",
 }
 _BUILD["snapshot"] = _BUILD["program"] + """
@@ -30,8 +32,14 @@ camera_meta, state or show. No world maps. Use s.perform for motion. Coordinates
 are world metres, pixels [row,col], EEF quaternions wxyz, THREE quaternions xyzw.
 
 windows maps a short name to [camera,row,col,height,width], up to eight crops
-totalling 8192 pixels. Use head, left_wrist or right_wrist. Define synchronous
-build(frame,memory,previousNodes) in source. Name relevant components uniquely
+totalling at most 8192 pixels across all height*width products. Use head, left_wrist or right_wrist.
+In source define observe(crops) and build(frame,memory,previousNodes).
+observe runs in its own fresh JS context on only the current named crops.
+Return a flat dictionary of 1-6 numeric visual measurements of the manipulated
+object's motion or observable interaction with its surroundings. Choose the
+measurements yourself. Keep their meanings stable and use null for unknowns.
+No arm state, commanded pose, desired goal, stage or memory in observe.
+build receives the result as frame.effects. Name relevant components uniquely
 with stable identifiers. %s
 readout maps short names to numbers or null (unknown). Keep memory small.
 Optional windows apply to the next frame. frame has step, arms, action and crops.
@@ -59,11 +67,20 @@ up to four readouts. h.records has aligned {idx,action,state} with arms, nodes
 and evidence plus forecast_error. Each named node has parent, matrix (world column-major), bounds
 (local min/max or null), site. Propose 2-4 distinct alternatives of form
 {action:"move_to",arm,xyz,substeps} (optional quat) or
-{action:"set_gripper",arm,val,steps}, counts 1-50. Predict matching subsets
-of 1-6 readout fields for each alternative. Return a finite utility, higher wins.
+{action:"set_gripper",arm,val,steps}, counts 1-50.
+h.effects is the aligned history of observe outputs. predict(h,a) returns
+predicted NEXT visual measurements for the same nonempty subset of observe
+keys for every candidate. These are checked after execution by observe.
+Do not copy commands into predictions. value(h,p) scores only the predicted
+effects given the current history. Higher finite utility wins. When all
+forecasts are identical, optional prefer(h,a) can rank the commands directly
+by finite score. This is counted separately. No arbitrary epsilon to break ties.
+Read h.records.at(-1).state.last_transition (null initially, otherwise
+{step,before,predicted,observed,error,change}). Use measured changes and errors
+to update your proposals and estimates. Distinguish missing evidence from zero.
 The stages run independently. No shared globals across calls.
 Inspect s.components(). Use d=s.propose(), inspect predictions and scores,
-then s.perform(d["ticket"]) only if appropriate. Ties, unknown forecasts and
+then s.perform(d["ticket"]) only if appropriate. Unresolved ties, command_echo, missing evidence and
 unresolved disagreement produce no ticket. Inspect d["abstain"] and s.components().
 One ticket permits one primitive. Inspect the receipt and scene status before
 continuing. Re-propose after each motion. End the program on incomplete motion.
