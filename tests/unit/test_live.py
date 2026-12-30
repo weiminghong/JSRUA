@@ -244,6 +244,22 @@ class Loop(unittest.TestCase):
             self.scene.propose()
         self.assertFalse(self.robot.calls)
 
+    def test_repeated_move_requires_review_even_across_rebuild(self):
+        policy = POLICY.replace("h.measurements.at(-1).delta", ".02")
+        self.build(policy=policy)
+        for _ in range(2):
+            result = self.scene.perform(self.scene.propose()["ticket"])
+        motion = result["scene"]["last_transition"]["movement"]
+        self.assertEqual(motion["remaining_m"], [.01,0,0])
+        self.assertEqual(motion["delta_m"], [0,0,0])
+        self.build(BUILD+" ", policy)
+        decision = self.scene.propose()
+        self.assertEqual(decision["abstain"], "repeated_move")
+        self.assertNotIn("ticket", decision)
+        self.assertEqual(len(self.robot.calls), 2)
+        self.scene.begin()
+        self.assertIn("ticket", self.scene.propose())
+
     def test_equal_effect_preference_is_separate_and_logged(self):
         policy = POLICY.replace("h.measurements.at(-1).delta - a.xyz[0]", "h.effects.at(-1).delta")
         self.build(policy=policy)
@@ -457,6 +473,18 @@ class Loop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 request()
         self.assertEqual(len(self.robot.calls),1)
+        self.scene.begin()
+        restarted = self.build()
+        self.assertEqual(restarted["interrupted"]["observed"], actual["stopped"])
+        self.assertEqual(restarted["interrupted"]["executed"], 2)
+        call = dict(stateful=True, tool="move_to", ok=True, env_steps=2,
+                    kwargs=dict(arm="left", xyz=[.01,0,.8], substeps=3))
+        audit_scene_actions(self.log, [call])
+        with self.assertRaisesRegex(ValueError, "stop evidence"):
+            audit_scene_actions([r for r in self.log if r["op"]!="js_stop_observation"], [call])
+        self.assertIsNone(restarted["last_transition"])
+        self.assertIsNone(self.scene.history.records[-1]["action"])
+        self.assertEqual(len(self.scene.history.records), 1)
 
     def test_native_short_plan_is_complete_only_when_all_waypoints_execute(self):
         self.robot.path_length = 2

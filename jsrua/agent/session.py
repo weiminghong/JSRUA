@@ -38,6 +38,9 @@ observe runs in its own fresh JS context on only the current named crops.
 Return a flat dictionary of 1-6 numeric visual measurements of the manipulated
 object's motion or observable interaction with its surroundings. Choose the
 measurements yourself. Keep their meanings stable and use null for unknowns.
+Choose cues that could distinguish the consequences of your alternatives,
+including an observable interaction when motion alone is uninformative.
+Keep genuine no-change predictions. Do not encode a preference in a sensor.
 No arm state, commanded pose, desired goal, stage or memory in observe.
 build receives the result as frame.effects. Name relevant components uniquely
 with stable identifiers. %s
@@ -45,7 +48,7 @@ readout maps short names to numbers or null (unknown). Keep memory small.
 Optional windows apply to the next frame. frame has step, arms, action and crops.
 frame.previousReview is null or {step,views} from the previous completed motion's
 pre-action check. It is historical evidence, not a measurement at the new step.
-Each crop has rgb, depth (null if invalid), rc, K, E. unproject(crop,row,col)
+Each crop has rgb[row][col][channel], depth[row][col] (null if invalid), rc, K, E. unproject(crop,row,col)
 returns a world Vector3 or null at a local pixel. Components are hypotheses.
 For one matched landmark, fitSite([[crop,row,col],...]) fits 2-3 distinct views
 and returns {point,error_px,gap_m,determinant} or null for degenerate rays.
@@ -76,14 +79,23 @@ effects given the current history. Higher finite utility wins. When all
 forecasts are identical, optional prefer(h,a) can rank the commands directly
 by finite score. This is counted separately. No arbitrary epsilon to break ties.
 Read h.records.at(-1).state.last_transition (null initially, otherwise
-{step,before,predicted,observed,error,change}). Use measured changes and errors
+{step,before,predicted,observed,error,change,movement}). movement contains arm,
+delta_m (actual EEF displacement) and remaining_m (target minus actual EEF,
+null for gripper). Use measured changes and errors
 to update your proposals and estimates. Distinguish missing evidence from zero.
+state.interrupted holds any immediately preceding incomplete attempt with
+action, executed count, movement and optional visual observation at the stop.
+Keep this separate from completed predictions. Check the step before use.
 The stages run independently. No shared globals across calls.
 Inspect s.components(). Use d=s.propose(), inspect predictions and scores,
 then s.perform(d["ticket"]) only if appropriate. Unresolved ties, command_echo, missing evidence and
 unresolved disagreement produce no ticket. Inspect d["abstain"] and s.components().
 One ticket permits one primitive. Inspect the receipt and scene status before
 continuing. Re-propose after each motion. End the program on incomplete motion.
+After two consecutive identical completed move_to commands a third identical
+request in one run returns repeated_move without a ticket. Inspect feedback.
+End the episode with one finish tool call. Supply both status (success,
+failure or stuck) and a short summary string, including after a program error.
 """
 
 

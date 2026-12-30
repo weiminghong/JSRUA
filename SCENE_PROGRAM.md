@@ -77,8 +77,13 @@ the actual images before claiming object tracking or contact.
 
 The latest `state.last_transition` contains its step, before, predicted,
 observed, error and change. Only the dispatched candidate gets measured.
+Movement reports actual EEF displacement and the remaining target offset in
+metres. Two consecutive completed identical moves in one run require review
+before a third identical request. The host never substitutes its own action.
 An interrupted move may return a separate stopped observation. It consumes
-the ticket and requires a new program. No intermediate servo feedback is implied.
+the ticket and requires a new program. The next build exposes the attempt as
+`state.interrupted`, separate from the history of completed motions. No
+intermediate servo feedback is implied.
 
 By default, a strict disagreement triggers an optional reserved camera query
 at the same time index. Each pair with different preferred commands needs

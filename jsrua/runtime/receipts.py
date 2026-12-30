@@ -119,16 +119,23 @@ def audit_scene_actions(events, ledger):
     A changed primary preference says nothing about counterfactual task success.
     A call without a complete transition is reported separately.
     """
+    from .feedback import motion_feedback, repeated_move
     motions = iter(row for row in ledger if row["stateful"])
+    recent = []
     summary = []
     prior = decision = active = None
     revision = last = 0
-    build = expected = stop = None
+    build = expected = stop = interrupted = None
     for row in events:
         op = row["op"]
-        if op == "js_build":
+        if op == "js_program":
+            recent.clear()
+            decision = None
+        elif op == "js_build":
             if active or prior or row["revision"] != revision + 1:
                 raise ValueError("incomplete transition or revision gap")
+            if stop or row["record"]["state"].get("interrupted") != interrupted:
+                raise ValueError("stop evidence mismatch")
             if expected is not None and build["sources"][0] == row["sources"][0]:
                 from jsrua.scene.live import prediction_error
                 step, action, predicted = expected
@@ -138,6 +145,8 @@ def audit_scene_actions(events, ledger):
                 error = prediction_error(actual, predicted)
                 transition = dict(step=step, before=before, predicted=predicted,
                                   observed=actual, error=error, change=prediction_error(actual, before))
+                if "interrupted" in build["record"]["state"]:
+                    transition["movement"] = motion_feedback(action, build["record"]["state"]["arms"], state["arms"])
                 if (step != row["step"] or row["record"]["idx"] != step
                         or row["record"]["action"] != action or row["error"] != error
                         or state["forecast_error"] != error or state["last_transition"] != transition):
@@ -180,6 +189,8 @@ def audit_scene_actions(events, ledger):
             cmd = decision["candidates"][i]
             if "effects" in build["record"]["state"]:
                 from jsrua.planning.choice import command_echo
+                if "interrupted" in build["record"]["state"] and repeated_move(recent, cmd):
+                    raise ValueError("repeated move without review")
                 observed = build["record"]["state"]["effects"]
                 for vote in (decision, *decision["alternatives"]):
                     if (command_echo(vote["candidates"], vote["forecasts"]) or
@@ -204,10 +215,12 @@ def audit_scene_actions(events, ledger):
                 raise ValueError("unmatched receipt")
             offer, call, cmd = active
             if "effects" in build["record"]["state"]:
+                interrupted = None
                 if row["complete"]:
+                    recent = [*recent[-1:],cmd]
                     expected = (row["step"], cmd, offer["forecasts"][offer["selected"]])
-                elif row["executed"] > 0:
-                    stop = (last, row["step"])
+                elif "interrupted" in build["record"]["state"] or row["executed"] > 0:
+                    stop = (last, row["step"], row["stop"])
             count = row["executed"]
             requested = planned_count(cmd, row["waypoints"])
             if (type(count) != int or not 0 <= count <= requested or
@@ -222,9 +235,15 @@ def audit_scene_actions(events, ledger):
                                 changed_primary=offer["initial"][0] != offer["selected"]))
             active = None
         elif op == "js_stop_observation":
-            if stop != (row["attempt"], row["step"]):
+            if not stop or stop[:2] != (row["attempt"], row["step"]):
                 raise ValueError("unmatched stop observation")
+            if "interrupted" in build["record"]["state"]:
+                interrupted = {k:v for k,v in row.items() if k not in ("op","attempt")}
+                if (row["action"] != cmd or row["executed"] != count or row["stop"] != stop[2]
+                        or row["before"] != build["record"]["state"]["effects"]
+                        or (not count and row["observed"] is not None)):
+                    raise ValueError("invalid stop evidence")
             stop = None
-    if active or prior or next(motions, None) is not None:
+    if active or prior or stop or next(motions, None) is not None:
         raise ValueError("missing receipt or unaccounted motion")
     return summary

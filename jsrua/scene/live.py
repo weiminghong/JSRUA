@@ -10,7 +10,7 @@ from jsrua.perception.windows import (
     NAME, calibrated_depth, capture, check_windows, evidence, separating_sites, vector,
 )
 from jsrua.planning.choice import ReviewRule, compare_scenes, number
-from jsrua.runtime.feedback import History
+from jsrua.runtime.feedback import History, motion_feedback, repeated_move
 from jsrua.runtime.javascript import javascript
 from jsrua.runtime.receipts import planned_count
 
@@ -105,8 +105,11 @@ class LiveScene:
         self.previous_review = None
         self.stage = None
         self.comparison = None
+        self.interrupted = None
+        self.recent = []
 
     def begin(self):
+        self.recent.clear()
         self.paused = False
         self.pending = None
         self.stage = None
@@ -171,7 +174,8 @@ class LiveScene:
         windows = check_windows(result.get("windows", self.windows), self.check_camera)
         views = evidence(result["nodes"], frame["crops"])
         values = result["readout"]
-        public = dict(arms=frame["arms"], nodes=result["nodes"], evidence=views, effects=effects)
+        public = dict(arms=frame["arms"], nodes=result["nodes"], evidence=views, effects=effects,
+                      interrupted=self.interrupted)
         record = dict(idx=state.step, state=public, action=incoming)
         past, rows = (), ()
         if self.history:
@@ -184,7 +188,8 @@ class LiveScene:
         error = prediction_error(effects, forecast if incoming and past else None)
         if incoming and past and forecast and (not self.comparison or self.comparison["step"] != state.step):
             before = rows[-1]["state"]["effects"]
-            self.comparison = dict(step=state.step, before=before, predicted=forecast, observed=effects,
+            movement = motion_feedback(incoming, rows[-1]["state"]["arms"], frame["arms"])
+            self.comparison = dict(step=state.step, movement=movement, before=before, predicted=forecast, observed=effects,
                                    error=error, change=prediction_error(effects, before))
         public["last_transition"] = self.comparison
         public["forecast_error"] = error
@@ -210,7 +215,7 @@ class LiveScene:
                     extra_views=self.queries,
                     step=self.history.records[-1]["idx"] if self.ready else None,
                     error=self.last_error if self.ready else None,
-                    last_transition=self.comparison, check=self.stage)
+                    last_transition=self.comparison, interrupted=self.interrupted, check=self.stage)
 
     def components(self):
         self._current()
@@ -260,6 +265,8 @@ class LiveScene:
             elif reason == "disagreement":
                 reason = "indistinguishable"
         decision = votes[0]
+        if reason is None and repeated_move(self.recent, decision.action):
+            reason = "repeated_move"
         self.stage = reason
         result = dict(**asdict(decision), revision=self.revision, abstain=reason,
                       initial=initial, checks=self.checks if queried else None, separating=pairs,
@@ -308,7 +315,9 @@ class LiveScene:
                       revision=self.revision, delta=after.take_action_cnt-state.take_action_cnt,
                       waypoints=waypoints, executed=receipt.actions_used, stop=receipt.stop_reason))
         stopped = None
+        self.interrupted = None
         if complete:
+            self.recent = [*self.recent[-1:], action]
             self.previous_review = (dict(step=decision.step, views=self.checks)
                                     if self.checks is not None else None)
             self.incoming = action
@@ -330,9 +339,17 @@ class LiveScene:
                         stopped = observe(run, crops)
                 except Exception:
                     stopped = None
-                self.log(dict(op="js_stop_observation", attempt=self.attempt,
-                              step=after.step, observed=stopped))
-                self.stage = "inspect incomplete motion and reconstruct in a new program"
+            # Preserve evidence across a program boundary, without appending an
+            # action edge to the next estimator or scoring the old forecast.
+            side = action["arm"]
+            endpoint = vector(after.arm(side).eef_pos, (3,)).tolist()
+            previous = self.history.records[-1]["state"]
+            movement = motion_feedback(action, previous["arms"], {side:dict(eef_pos=endpoint)})
+            self.interrupted = dict(step=after.step, action=action, executed=receipt.actions_used,
+                                    stop=receipt.stop_reason, movement=movement,
+                                    before=previous["effects"], observed=stopped)
+            self.log(dict(op="js_stop_observation", attempt=self.attempt, **self.interrupted))
+            self.stage = "inspect incomplete motion and reconstruct in a new program"
             self.history, self.memory, self.nodes = None, {}, {}
             self.origin = self.forecast = self.incoming = None
             self.previous_review = None

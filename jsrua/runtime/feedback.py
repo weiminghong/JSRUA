@@ -10,6 +10,20 @@ import math
 MODES = ('free', 'check', 'program', 'graph')
 
 
+def motion_feedback(action, before, after):
+    """Separate measured EEF displacement from target error and visual change."""
+    side = action["arm"]
+    a, b = before[side]["eef_pos"], after[side]["eef_pos"]
+    delta = [y-x for x,y in zip(a,b)]
+    error = ([y-x for x,y in zip(b,action["xyz"])] if "xyz" in action else None)
+    return dict(arm=side, delta_m=delta, remaining_m=error)
+
+
+def repeated_move(recent, action):
+    """Require model review for a third identical completed pose request in one call."""
+    return action["action"] == "move_to" and recent[-2:] == [action, action]
+
+
 @dataclass(frozen=True)
 class History:
     observations: tuple
