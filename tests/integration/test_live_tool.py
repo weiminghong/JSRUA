@@ -81,7 +81,9 @@ def cell(build, mode="program"):
         d=s.propose()
         r=s.perform(d["ticket"])
 {refresh}
-        assert s.components()["status"]==("ready" if r["receipt"]["reached"] else "remeasured")
+        assert s.components()["status"]=="ready"
+        if not r["receipt"]["reached"]:
+            assert s.components()["interrupted"]["executed"]>0
     print("two moves")
 """
 
@@ -101,13 +103,31 @@ def fixed_transport(source, callbacks, timeout, *, on_compiled):
         result = dispatch(callbacks, ["scene.perform", [offer["ticket"]], {}])
         if snapshot:
             dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
-        expected = "ready" if result["receipt"]["reached"] else "remeasured"
-        assert dispatch(callbacks, ["scene.components", [], {}])["status"] == expected
+        scene = dispatch(callbacks, ["scene.components", [], {}])
+        assert scene["status"] == "ready"
+        if not result["receipt"]["reached"]:
+            assert scene["interrupted"]["executed"] > 0
     return "two moves\n"
 
 
 @unittest.skipUnless(find_spec("pyrualean"), "PyRUA-Lean source required")
 class Integrated(unittest.TestCase):
+    def test_menu_matches_installed_native_defaults_and_preserves_explicit_values(self):
+        from inspect import signature
+        from pyrualean.robotwin import RobotwinRobot
+        from jsrua.planning.choice import propose_menu
+        from jsrua.runtime.feedback import History
+        history = History(({},), (dict(idx=0, state={}, action=None),))
+        for kind in ("move_to", "rotate_wrist", "release", "set_gripper"):
+            params = signature(getattr(RobotwinRobot, kind)).parameters
+            defaults = {k:p.default for k,p in params.items()
+                        if k in ("val","steps","substeps") and p.default is not p.empty}
+            intent = dict(action=kind, arm="left", node="bar")
+            explicit = {k:None for k in defaults}
+            commands = [intent.copy(), dict(intent, **explicit)]
+            menu, _, _ = propose_menu([history], lambda *_:commands)
+            self.assertEqual(menu, [dict(intent, **defaults), dict(intent, **explicit)])
+
     def test_program_budget_survives_prompt_projection(self):
         from pyrualean.arms import ArmToolkit
         from pyrualean.robotwin import RobotwinRobot

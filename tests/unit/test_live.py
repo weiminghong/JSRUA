@@ -388,6 +388,37 @@ class Loop(unittest.TestCase):
                 source += " "
                 self.assertEqual(read(), 1)
 
+    def test_memory_can_be_cleared_without_removing_bounds(self):
+        for source, mode in ((BUILD,"program"), (GRAPH,"graph")):
+            scene = LiveScene(Robot(), self.log.append, mode)
+            start = source.index("memory:{")
+            end = source.index("}",start)+1
+            def load(value):
+                return scene.reconstruct(source[:start]+"memory:"+value+source[end:],
+                                         WINDOWS, POLICY, memory={"x":.1})
+            load("null")
+            self.assertIsNone(scene.memory)
+            scene.perform(scene.propose()["ticket"])
+            self.assertAlmostEqual(scene.components()["readout"]["delta"], -.01)
+            with self.assertRaisesRegex(ValueError,"memory object"):
+                load("[]")
+            with self.assertRaisesRegex(ValueError,"memory budget"):
+                load("{x:'a'.repeat(8192)}")
+
+    def test_native_release_defaults_are_explicit_in_the_ticket(self):
+        template = "function propose(){return {action:'release',arm:'left',node:'bar' EXTRA}}"
+        for extra, steps in (("",10),(",steps:12",12)):
+            self.build(policy=template.replace(" EXTRA",extra))
+            offer = self.scene.propose()
+            self.assertEqual(offer["candidates"], (
+                dict(action="release", arm="left", val=1., steps=steps),))
+            self.assertEqual(offer["intents"][0]["val"],1.)
+        for invalid in (",val:null",",val:-1",",steps:0"):
+            self.build(policy=template.replace(" EXTRA",invalid))
+            with self.assertRaises(ValueError):
+                self.scene.propose()
+        self.assertEqual(self.robot.calls, [])
+
     def test_model_initialization_never_overrides_a_seed_or_retries_bad_output(self):
         source = BUILD.replace("const crop =", "memory ||= {x:.5}; const crop =").replace(
             "(memory?.x ?? 0)", "memory.x")
@@ -625,7 +656,8 @@ class Loop(unittest.TestCase):
             scene.reconstruct(source, WINDOWS, POLICY)
             first = scene.propose()
             result = scene.perform(first["ticket"])
-            self.assertEqual(result["scene"]["status"], "remeasured")
+            self.assertEqual(result["scene"]["status"], "ready")
+            self.assertIsNotNone(result["scene"]["interrupted"])
             self.assertFalse(result["receipt"].reached)
             self.assertEqual(len(robot.calls), 1)
             current = scene.components()

@@ -200,10 +200,20 @@ def propose_menu(histories, evaluate):
     intents = raw if isinstance(raw, list) else [raw]
     if not 1 <= len(intents) <= 4:
         raise ValueError("intent count")
-    # Empty selections use all effects. Keep recorded intents canonical.
+    # Materialize PyRUA defaults before prediction. Replay and dispatch still
+    # require explicit, identical fields. Never replace an invalid value.
     for intent in intents:
-        if type(intent) is dict and intent.get("requires") == []:
+        if type(intent) is not dict:
+            continue
+        if intent.get("requires") == []:
             del intent["requires"]
+        kind = intent.get("action")
+        if kind in ("move_to", "rotate_wrist"):
+            intent.setdefault("substeps", 25)
+        if kind in ("release", "set_gripper"):
+            intent.setdefault("steps", 10)
+            if kind == "release":
+                intent.setdefault("val", 1.)
     return intents, None, compare
 
 

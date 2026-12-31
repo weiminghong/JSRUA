@@ -48,7 +48,9 @@ def validate(result):
     if (type(values) != dict or not 1 <= len(values) <= 24 or
             any(not NAME.fullmatch(k) or not (v is None or number(v)) for k, v in values.items())):
         raise ValueError("invalid readout")
-    if type(result["memory"]) != dict or len(json.dumps(result["memory"], allow_nan=False)) > 8192:
+    if result["memory"] is not None and type(result["memory"]) != dict:
+        raise ValueError("expected memory object or null")
+    if len(json.dumps(result["memory"], allow_nan=False)) > 8192:
         raise ValueError("memory budget")
 
 
@@ -525,5 +527,7 @@ class LiveScene:
                     self.ready, self.status = False, "inspect_receipt"
                     self.stage = "reconstruction failed after missed endpoint"
                 else:
-                    self.restarted, self.paused, self.status = True, False, "remeasured"
+                    # Readiness belongs to the new observation. The miss remains
+                    # explicit in the native receipt and state.interrupted.
+                    self.restarted, self.paused = True, False
         return dict(scene=self.summary(), receipt=receipt, stopped=stopped)

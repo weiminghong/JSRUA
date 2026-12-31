@@ -56,14 +56,15 @@ grasp. The commands target a simulator.
   For a child that follows its parent, use `{parent:"frame",local:[x,y,z]}`
   or a 16-number local transform. This form persists in previousNodes.
   The policy always receives the composed world matrix.
-- Readouts are 1–24 named scalar estimates or null. Memory is a JSON object
+- Readouts are 1–24 named scalar estimates or null. Memory is null or a JSON object
   bounded to 8192 serialized characters. On a fresh start without a seed,
   including a source change or reset after interrupted motion, the first
   `build` receives `null` for memory. Initialize it in JS, e.g.
   `memory ??= {}`, before reading fields. To use the former empty-object
   convention, explicitly seed a new source with `memory={}`. An empty object
   returned by a build or an omitted output memory becomes `{}` on the next
-  frame. The host never retries with invented state. Optional windows apply to the next
+  frame. Explicit output `null` clears memory. The host never retries with
+  invented state. Optional windows apply to the next
   observation. Rebuilding the same step starts from the pre-frame memory.
   Changing the scene source starts a new history. A new seed replaces memory
   without dropping the measured history for unchanged source.
@@ -110,6 +111,9 @@ can increase error at the intended site. Report the distances separately.
 offset using the policy's cost. It returns {offset,value} without certifying
 feasibility. Wrist rotation takes `rotate_wrist`, delta_yaw_deg and substeps.
 `set_gripper` and `release` take val and steps. Use 1–50 steps or substeps.
+The menu fills omitted fields using PyRUA defaults before recording the
+intent and evaluating forecasts. Defaults are 25 substeps, 10 gripper steps
+and val 1.0 for release only. Explicit invalid fields remain invalid.
 All forms require arm and node. Omitting `requires` or passing `requires:[]`
 requires every observed effect. A nonempty list selects specific keys.
 The host removes an empty list before resolving and recording the intent.
@@ -187,8 +191,9 @@ An interrupted move consumes its ticket. The next build exposes the attempt as
 `state.interrupted`, separate from the history of completed motions. If a
 planned translation executed every waypoint but missed the 10 mm reach
 tolerance, the host checks the reported endpoint against the measured arm
-and rebuilds from the same stopped image with empty memory. On status
-`remeasured`, inspect the miss and the new components before deciding
+and rebuilds from the same stopped image with fresh memory. Status
+`ready` describes the scene. Check `receipt.reached` for the motion outcome.
+Inspect the miss in `state.interrupted` and the new components before deciding
 whether to request a fresh proposal. There is no automatic motion or score
 for the interrupted forecast. A second consecutive miss in the program,
 incomplete path, absent measurement or terminal state requires stopping.

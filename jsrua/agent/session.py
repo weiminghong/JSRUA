@@ -60,8 +60,8 @@ build receives the result as frame.effects. Name relevant components uniquely
 with stable identifiers. %s
 readout maps short names to numbers or null (unknown). Initialize memory in
 build. It is null on a fresh start unless you pass a seed to reconstruct.
-An explicit {} is already initialized. Return a small memory object for the
-next frame. Same-frame edits reuse the original input, not the new output.
+An explicit {} is initialized. Return a small object for the next frame
+or null to clear it. Same-frame edits reuse the original input.
 Optional windows apply to the next frame. frame has step, arms, action and crops.
 frame.previousReview is null or {step,views} from the previous completed motion's
 pre-action check. It is historical evidence, not a measurement at the new step.
@@ -100,6 +100,7 @@ solveLocal(initialOffset,radius,cost) minimizes your finite cost(offset) in
 a local box and returns {offset,value}. Check residuals before proceeding.
 Other intents: {action:"set_gripper" or "release",arm,node,val,steps} or
 {action:"rotate_wrist",arm,node,delta_yaw_deg,substeps}. Counts 1-50.
+Defaults are 25 substeps, 10 gripper steps and val=1 for release only.
 Omit requires or pass [] to require ALL effects. A nonempty requires list
 selects effect keys. Missing or clipped required
 measurements block motion. Optional within_m bounds TCP distance to node,
@@ -143,11 +144,10 @@ your decision should depend on these measurements. Keep a valid static target.
 Revise or pause if the basis for acting is lost. Unresolved ties, command_echo, missing evidence and
 unresolved disagreement produce no ticket. Inspect d["abstain"] and s.components().
 One ticket permits one primitive. Inspect the receipt and scene status before
-continuing. Re-propose after each motion. On scene status "remeasured", a
-planned translation finished outside reach tolerance. It remains a miss.
-The scene was rebuilt from the measured stop with fresh memory. Inspect
-s.components() and state.interrupted before deciding again. End the program
-on any other incomplete motion.
+continuing. Only scene status "ready" permits another proposal. It describes
+the current observation, never motion success. If a full path missed its
+target and the new scene is ready, inspect s.components()["interrupted"]
+and the measured pose before deciding again. Other stops end the program.
 After two consecutive identical completed move_to commands a third identical
 request in one run returns repeated_move without a ticket. Inspect feedback.
 End the episode with one finish tool call. Supply both status (success,
