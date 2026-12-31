@@ -243,8 +243,7 @@ mutable JS heap. Each invocation re-executes the build on bounded input.
 The three scene conditions allow state, RGB, depth, camera metadata, show,
 the pinned guide and the four scene methods. They expose no direct motion or
 world-map callback. Base keeps the native motion calls and no scene extension.
-Scene conditions receive the validated initial head intrinsics and extrinsics
-alongside the image dimensions. These are the same matrices available through
-`camera_meta`. A read-only query still consumes a program call. This changes
-when information is shown relative to earlier runs and to the native base.
+Initial camera dimensions accompany the views. Calibration remains available
+through `camera_meta`. A read-only program still consumes a full call.
+Current sensor queries and conditional actions can share a program.
 Keep untrusted code out of the host. Only Linux uses the production transport.
