@@ -136,6 +136,15 @@ class Relations(unittest.TestCase):
         audit_scene_actions(self.log,ledger)
         with self.assertRaisesRegex(ValueError, "missing post-action"):
             audit_scene_actions([e for e in self.log if e.get("step") != 1 or e["op"] == "js_receipt"],ledger)
+        refreshed = self.scene.reconstruct(TRACK, {"view":["head",0,0,5,5]}, FOLLOW)
+        self.assertFalse(refreshed["clipped"])
+        self.assertEqual(refreshed["last_transition"], completed)
+        self.assertEqual(refreshed["forecast_error"], {"u":None})
+        audit_scene_actions(self.log,ledger)
+        forged = deepcopy(self.log)
+        forged[-1]["error"] = {"u":-1}
+        with self.assertRaisesRegex(ValueError, "altered transition"):
+            audit_scene_actions(forged,ledger)
         self.scene.reconstruct(BUILD, WINDOWS, FOLLOW)
         self.assertIsNone(self.scene.components()["last_transition"])
 

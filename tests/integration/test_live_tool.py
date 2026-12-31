@@ -1,5 +1,6 @@
 """Real PyRUA toolkit and robot API, synthetic image and actuator backend."""
 from contextlib import ExitStack
+from copy import deepcopy
 from importlib.util import find_spec
 import io
 import json
@@ -176,6 +177,66 @@ class Integrated(unittest.TestCase):
             next(r for r in ledger if r["stateful"])["kwargs"]["xyz"][0] = 42
             with self.assertRaises(ValueError):
                 audit_scene_actions(rows, ledger)
+
+    def test_build_revises_relation_from_executed_forecasts_only(self):
+        from pyrualean.robotwin import RobotwinRobot
+        from jsrua.scene.live import LiveScene
+        from tests.unit.test_live import OBSERVER
+        if sys.platform != "linux":
+            engine = patch("jsrua.scene.live.javascript", fixture_engine)
+            engine.start()
+            self.addCleanup(engine.stop)
+        source = OBSERVER + """
+        function build(frame) {
+          const t=frame.last_transition
+          const a=t?.alternatives[0]?.error.delta
+          const x=Number.isFinite(a) && Math.abs(a)<Math.abs(t.error.delta) ? .03 : 0
+          const representation = CREATE
+          return {...representation,readout:{direction:1},
+              alternatives:[{...representation,readout:{direction:-1}}]}
+        }"""
+        policy = """
+        function propose(h) {
+          return [-.01,.01].map(dx=>({action:'move_to',arm:'left',node:'end',
+                    offset:[dx,0,0],tip:'eef',substeps:3}))
+        }
+        function predict(h,a) {
+          const origin=h.records.at(-1).state.nodes.end.matrix[12]
+          return {delta:a.xyz[0]<origin ? .4 : .02*h.measurements.at(-1).direction}
+        }
+        function value(h,p) {return -Math.abs(p.delta)}
+        """
+        for mode,create in (("program", "(()=>{const root=new THREE.Group();"
+                            "root.name='end';root.position.set(x,0,.8);return {root}})()"),
+                            ("graph","{nodes:{end:[x,0,.8]}}")):
+            for pixel, expected_x in ((1,.04),(3,.01)):
+                with self.subTest(mode=mode, pixel=pixel):
+                    backend, events = Backend(), []
+                    robot = RobotwinRobot(backend, primitives="no-vla")
+                    backend.sensor.pixels[1] = pixel
+                    scene = LiveScene(robot,events.append,mode)
+                    scene.reconstruct(source.replace("CREATE",create), WINDOWS, policy)
+                    choice = scene.propose()
+                    self.assertEqual(choice["selected"],1)
+                    scene.perform(choice["ticket"])
+                    t = scene.components()["last_transition"]
+                    self.assertEqual(t["predicted"], {"delta":.02})
+                    alt, = t["alternatives"]
+                    self.assertEqual(alt["predicted"], {"delta":-.02})
+                    self.assertAlmostEqual(alt["error"]["delta"], 0. if pixel == 1 else .04)
+                    d = scene.propose()
+                    self.assertIn("ticket", d)
+                    self.assertAlmostEqual(d["candidates"][d["selected"]]["xyz"][0],expected_x)
+                    scene.perform(d["ticket"])
+                    np.testing.assert_allclose(backend.sensor.calls, [[.01,0,.8],[expected_x,0,.8]])
+                    ledger = [r.to_dict() for r in robot._ledger.records]
+                    audit = audit_scene_actions(events, ledger)
+                    self.assertEqual([r["executed"] for r in audit], [3,3])
+                    self.assertTrue(all(r["complete"] for r in audit))
+                    forged = deepcopy(events)
+                    next(e for e in forged if e["op"]=="js_decision")["alternatives"][0]["forecasts"][1]["delta"] = .3
+                    with self.assertRaisesRegex(ValueError, "forecast observation mismatch"):
+                        audit_scene_actions(forged,ledger)
 
     def test_program(self):
         self.run_case("program")

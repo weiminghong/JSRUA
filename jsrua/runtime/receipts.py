@@ -123,13 +123,30 @@ def _check_vote(vote, menu, step, *, bound=False):
         raise ValueError("inconsistent review ranking")
 
 
+def _legacy_transition(step, action, predicted, build, state):
+    """Read-only reconstruction for frozen single-forecast records."""
+    from .feedback import motion_feedback, prediction_error
+    previous = build["record"]["state"]
+    before, actual = previous["effects"], state["effects"]
+    clipped = state["clipped"] if "next_windows" in build else ()
+    unavailable = set(clipped).union(previous["clipped"]) if "next_windows" in build else ()
+    transition = dict(step=step, before=before, predicted=predicted, observed=actual,
+                      error=prediction_error(actual, predicted, clipped),
+                      change=prediction_error(actual, before, unavailable))
+    if "interrupted" in previous:
+        transition["movement"] = motion_feedback(action, previous["arms"], state["arms"])
+    if "next_windows" in build:
+        transition["action"] = action
+    return transition
+
+
 def audit_scene_actions(events, ledger):
     """Join host reviews to the full native ledger, never to truncated MCP feedback.
 
     A changed primary preference says nothing about counterfactual task success.
     A call without a complete transition is reported separately.
     """
-    from .feedback import motion_feedback, repeated_move
+    from .feedback import observed_transition, repeated_move
     from jsrua.planning.relations import NeedObservation, resolve, forecast_issue
     motions = iter(row for row in ledger if row["stateful"])
     recent = []
@@ -150,26 +167,35 @@ def audit_scene_actions(events, ledger):
             if (expected is not None and bound and build["mode"] != "snapshot"
                     and build["sources"][0] != row["sources"][0]):
                 raise ValueError("missing post-action observation")
-            if expected is not None and build["sources"][0] == row["sources"][0]:
-                from jsrua.scene.live import prediction_error
-                step, action, predicted = expected
-                state = row["record"]["state"]
-                before = build["record"]["state"]["effects"]
-                actual = state["effects"]
-                error = prediction_error(actual, predicted)
-                transition = dict(step=step, before=before, predicted=predicted,
-                                  observed=actual, error=error, change=prediction_error(actual, before))
-                if "interrupted" in build["record"]["state"]:
-                    transition["movement"] = motion_feedback(action, build["record"]["state"]["arms"], state["arms"])
-                if "next_windows" in build:
-                    transition["action"] = action
-                    unavailable = set(state["clipped"]).union(build["record"]["state"]["clipped"])
-                    transition["change"] = prediction_error(actual, before, unavailable)
-                    error = transition["error"] = prediction_error(actual, predicted, state["clipped"])
+            version = row.get("feedback_version", 1)
+            if (version not in (1, 2) or (version == 2 and "next_windows" not in row)
+                    or (build and version != build.get("feedback_version", 1))):
+                raise ValueError("unexpected feedback protocol")
+            state = row["record"]["state"]
+            same_source = build and build["sources"][0] == row["sources"][0]
+            if expected is not None and same_source:
+                step, action, predictions = expected
+                if version == 2:
+                    transition = observed_transition(step, action, predictions, build["record"]["state"], state)
+                else:
+                    transition = _legacy_transition(step, action, predictions[0], build, state)
+                error = transition["error"]
                 if (step != row["step"] or row["record"]["idx"] != step
                         or row["record"]["action"] != action or row["error"] != error
                         or state["forecast_error"] != error or state["last_transition"] != transition):
                     raise ValueError("forecast observation mismatch")
+            elif version == 2:
+                same_frame = same_source and build["step"] == row["step"]
+                frozen = build["record"]["state"]["last_transition"] if same_frame else None
+                error = frozen["error"] if frozen else {}
+                if state["last_transition"] != frozen or row["error"] != error or state["forecast_error"] != error:
+                    raise ValueError("altered transition without a motion")
+            if version == 2:
+                for alternate in row["alternatives"]:
+                    other = alternate["record"]["state"]
+                    if any(other[k] != state[k] for k in ("effects", "pixels", "clipped", "arms",
+                                                          "forecast_error", "last_transition")):
+                        raise ValueError("alternative changed observed evidence")
             expected = stop = None
             revision, build = row["revision"], row
             if bound is not None and bound != ("next_windows" in build):
@@ -274,7 +300,8 @@ def audit_scene_actions(events, ledger):
                 interrupted = None
                 if row["complete"]:
                     recent = [*recent[-1:],cmd]
-                    expected = (row["step"], cmd, offer["forecasts"][offer["selected"]])
+                    expected = (row["step"], cmd, [v["forecasts"][offer["selected"]]
+                                                  for v in (offer, *offer["alternatives"])])
                 elif "interrupted" in build["record"]["state"] or row["executed"] > 0:
                     stop = (last, row["step"], row["stop"])
             count = row["executed"]

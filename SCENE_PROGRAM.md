@@ -109,8 +109,18 @@ A transformed command or constant observer
 can still be uninformative. Compare predictions with persistence and inspect
 the actual images before claiming object tracking or contact.
 
-The latest `state.last_transition` contains its step, action, before, predicted,
-observed, error and change. Only the dispatched candidate gets measured.
+Before it rebuilds the scene, `build` receives `frame.last_transition`.
+It is null initially. The policy receives the same record through
+`state.last_transition`. It contains step, action, before, predicted,
+observed, error, change, alternatives and movement. Only the dispatched
+candidate gets measured. The primary forecast and every entry in
+`alternatives` (in the preceding build's order) concern this same command.
+Each alternative has predicted and error. Compare signed residuals
+(observed minus predicted) with change (observed minus before) per key.
+Missing, clipped or relabelled pixel measurements have null residuals.
+Reframing may update effects but cannot replace this first measurement.
+The program owns any decision about which hypotheses to keep. Matching a
+single observation does not establish an object's identity or contact mode.
 Movement reports actual EEF displacement and the remaining target offset in
 metres. Two consecutive completed identical moves in one run require review
 before a third identical request. The host never substitutes its own action.

@@ -19,6 +19,32 @@ def motion_feedback(action, before, after):
     return dict(arm=side, delta_m=delta, remaining_m=error)
 
 
+def prediction_error(values, forecast, unavailable=()):
+    """Signed measurement residuals. Unknowns do not count as zero error."""
+    def valid(x):
+        return type(x) in (int, float) and math.isfinite(x)
+    return {k: (values[k] - v if k not in unavailable and valid(values.get(k)) and valid(v) else None)
+            for k, v in (forecast or {}).items()}
+
+
+def observed_transition(step, action, predictions, prior, current):
+    """Compare all interpretations on one executed action and one camera observation."""
+    before, after = prior["effects"], current["effects"]
+    unavailable = set(prior["clipped"]) | set(current["clipped"])
+    for key in prior["pixels"].keys() | current["pixels"].keys():
+        if prior["pixels"].get(key) != current["pixels"].get(key):
+            unavailable.add(key)
+
+    def residual(p):
+        return prediction_error(after, p, unavailable)
+
+    primary, *alternatives = predictions
+    return dict(step=step, action=action, before=before, observed=after,
+                predicted=primary, error=residual(primary), change=residual(before),
+                alternatives=[dict(predicted=p, error=residual(p)) for p in alternatives],
+                movement=motion_feedback(action, prior["arms"], current["arms"]))
+
+
 def repeated_move(recent, action):
     """Require model review for a third identical completed pose request in one call."""
     return action["action"] == "move_to" and recent[-2:] == [action, action]

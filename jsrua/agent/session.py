@@ -96,8 +96,14 @@ predicted NEXT visual measurements for the same nonempty subset of observe
 keys for every candidate. These are checked after execution by observe.
 Do not copy commands into predictions. value(h,p) scores only the predicted
 effects given the current history. Higher finite utility wins.
-Read h.records.at(-1).state.last_transition (null initially, otherwise
-{step,action,before,predicted,observed,error,change,movement}). movement contains arm,
+build sees frame.last_transition before updating the scene. The policy sees
+the same h.records.at(-1).state.last_transition (null initially, otherwise
+{step,action,before,predicted,observed,error,change,movement,alternatives}).
+alternatives lists {predicted,error} in the PREVIOUS build's alternative order,
+all for the actual command. error = observed minus predicted. change = observed
+minus before. Unknown residuals are null. A same-step reframe preserves this
+first comparison. Use your own evidence to retain, revise or reject hypotheses.
+movement contains arm,
 delta_m (actual EEF displacement) and remaining_m (target minus actual EEF,
 null for gripper). Use measured changes and errors
 to update your proposals and estimates. Distinguish missing evidence from zero.
