@@ -1,4 +1,5 @@
 """Episode-scoped scene computation between real RoboTwin primitive calls."""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from hashlib import sha256
@@ -12,7 +13,7 @@ from jsrua.perception.windows import (
 from jsrua.planning.choice import ReviewRule, compare_scenes, context, number
 from jsrua.planning.relations import NeedObservation, resolve
 from jsrua.runtime.feedback import History, motion_feedback, observed_transition, repeated_move
-from jsrua.runtime.javascript import javascript
+from jsrua.runtime.javascript import StageRejected, javascript
 from jsrua.runtime.receipts import planned_count
 
 
@@ -178,6 +179,15 @@ class LiveScene:
         self._refresh(self._state())
         return self.components()
 
+    @contextmanager
+    def _evaluate(self, source, kind):
+        try:
+            with javascript(source, kind) as run:
+                yield run
+        except StageRejected as exc:
+            self.stage = str(exc)
+            raise
+
     def _refresh(self, state):
         started = perf_counter()
         self.ready, self.pending, self.status = False, None, "needs_build"
@@ -199,7 +209,7 @@ class LiveScene:
                 past, rows = self.history.observations[-3:], self.history.records[-3:]
         kind = "graph" if self.mode == "graph" else "scene"
         self.stage = "source compilation or observe(crops)"
-        with javascript(self.source, kind) as run:
+        with self._evaluate(self.source, kind) as run:
             effects, pixels, clipped = observe(run, frame["crops"])
             frame["effects"] = effects
             frame["clipped"] = clipped
@@ -293,7 +303,7 @@ class LiveScene:
         self._current()
         self.attempt += 1
         self.stage = "propose must reference a current node, with local offset instead of xyz"
-        with javascript(self.policy, "policy") as evaluate:
+        with self._evaluate(self.policy, "policy") as evaluate:
             alternatives = [dict(readout=h.observations[-1], state=h.records[-1]["state"])
                             for h in self.branches[1:]]
             raw = evaluate("propose", context(self.history, "program"), alternatives)
@@ -304,6 +314,11 @@ class LiveScene:
             intents = raw if isinstance(raw,list) else [raw]
             if not 1 <= len(intents) <= 4:
                 raise ValueError("intent count")
+            # An empty selection uses the same all-effects default as omission.
+            # Canonicalize before resolving any branch. The ledger stays strict.
+            for intent in intents:
+                if type(intent) is dict and intent.get("requires") == []:
+                    del intent["requires"]
             try:
                 actions = [resolve(i, self.history.records[-1]["state"]) for i in intents]
             except NeedObservation as missing:
@@ -322,7 +337,7 @@ class LiveScene:
                           sources=self.identity, votes=[asdict(d) for d in votes]))
             checked, pairs = self._check_view(initial)
             if checked is not None:
-                with javascript(self.policy, "policy") as evaluate:
+                with self._evaluate(self.policy, "policy") as evaluate:
                     updated, reason = compare_scenes(checked, evaluate, candidates=votes[0].candidates)
                 if updated[0].forecasts[0].keys() != votes[0].forecasts[0].keys():
                     raise ValueError("forecast fields changed during review")

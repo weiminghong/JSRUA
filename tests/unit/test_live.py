@@ -12,9 +12,9 @@ import numpy as np
 from jsrua.backends.pyrua.program import capabilities
 from jsrua.planning.choice import ReviewRule, readout_effect
 from jsrua.perception.windows import separating_sites
-from jsrua.runtime.javascript import javascript
+from jsrua.runtime.javascript import StageRejected, javascript
 from jsrua.runtime.receipts import audit_scene_actions
-from jsrua.runtime.js_worker import Engine, bootstrap
+from jsrua.runtime.js_worker import Engine, bootstrap, stage_reply
 from jsrua.scene.live import LiveScene
 
 
@@ -543,6 +543,35 @@ class Loop(unittest.TestCase):
         with fixture_engine(code, "policy") as run:
             for _ in range(2):
                 self.assertEqual(run("value", {}, {}), "|".join(["undefined"]*7)+"1")
+
+    def test_only_fixed_diagnostics_reach_scene_summary(self):
+        from hashlib import sha256
+        marker = "private_marker"
+        for expr, category in (("return {offset:[0,0,NaN]}", "number"),
+                               ("return undefined.private_marker", "property"),
+                               ("throw Error('private_marker')", "script")):
+            source = "function propose(){" + expr + "}"
+            self.build(policy=source)
+            with fixture_engine(source, "policy") as vm:
+                packet = stage_reply(vm, "propose", [{}, []])
+            self.assertEqual(packet, ["rejected", category])
+            receipt = ["compiled", sha256(source.encode()).hexdigest(), "policy"]
+            with patch("jsrua.scene.live.javascript", javascript), \
+                    patch("jsrua.runtime.javascript.sys.platform", "linux"), \
+                    patch("jsrua.runtime.javascript.subprocess.Popen"), \
+                    patch("jsrua.runtime.javascript.transfer", side_effect=[receipt, packet]):
+                with self.assertRaises(StageRejected):
+                    self.scene.propose()
+            self.assertTrue(self.scene.summary()["check"].startswith("propose - "))
+            self.assertNotIn(marker, str(self.scene.summary()))
+            self.assertIsNone(self.scene.pending)
+        self.assertNotIn(marker, str(StageRejected("build", marker)))
+        self.assertFalse(self.robot.calls)
+
+    def test_graph_node_error_categories(self):
+        for node, code in (("{xyz:[1,2]}", "xyz"), ("{unknown:42}", "transform")):
+            with fixture_engine("function build(){return {nodes:{part:" + node + "}}}", "graph") as vm:
+                self.assertEqual(stage_reply(vm, "build", []), ["rejected", code])
 
     def test_js_transport_requires_isolation_and_correct_receipt(self):
         if sys.platform != "linux":

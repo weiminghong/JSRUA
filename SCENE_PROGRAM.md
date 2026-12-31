@@ -91,7 +91,13 @@ World xyz is rejected in intents. Optional `limit_m` caps EEF translation.
 offset using the policy's cost. It returns {offset,value} without certifying
 feasibility. Wrist rotation takes `rotate_wrist`, delta_yaw_deg and substeps.
 `set_gripper` and `release` take val and steps. Use 1–50 steps or substeps.
-All forms require arm and node. Required measurements default to all effects.
+All forms require arm and node. Omitting `requires` or passing `requires:[]`
+requires every observed effect. A nonempty list selects specific keys.
+The host removes an empty list before resolving and recording the intent.
+Missing or clipped required effects block the command in both modes.
+When a JS call throws, `scene_update.check` can report the stage and a
+fixed error category. A script can throw deliberately. Treat the category
+as a debugging hint only. It provides no observation or permission to move.
 Optional `within_m` bounds the distance from TCP to the node and `tolerance_m`
 requires a matching surface depth residual. Neither proves contact.
 

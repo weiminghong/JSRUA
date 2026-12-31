@@ -83,7 +83,8 @@ solveLocal(initialOffset,radius,cost) minimizes your finite cost(offset) in
 a local box and returns {offset,value}. Check residuals before proceeding.
 Other intents: {action:"set_gripper" or "release",arm,node,val,steps} or
 {action:"rotate_wrist",arm,node,delta_yaw_deg,substeps}. Counts 1-50.
-Optional requires:[effect keys] defaults to all. Missing or clipped required
+Omit requires or pass [] to require ALL effects. A nonempty requires list
+selects effect keys. Missing or clipped required
 measurements block motion. Optional within_m bounds TCP distance to node,
 tolerance_m requires an observed site depth residual within that tolerance.
 For a new crop return {look:windows}. On reobserved, propose again at the same

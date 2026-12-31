@@ -66,6 +66,22 @@ class Engine:
         return json.loads(raw)
 
 
+def stage_reply(vm, name, args):
+    """Do not forward exception text, property names or stacks from a script."""
+    try:
+        return [name, vm(name, *args)]
+    except quickjs.JSException as exc:
+        line = str(exc).partition("\n")[0]
+        code = {
+            "Error: nonfinite": "number",
+            "Error: invalid xyz": "xyz",
+            "Error: expected xyz or matrix": "transform",
+        }.get(line, "script")
+        if line.startswith("TypeError: cannot read property"):
+            code = "property"
+        return ["rejected", code]
+
+
 def main():
     library = bootstrap()
     run_path(str(HERE / "limits.py"))["restrict"]()
@@ -74,8 +90,10 @@ def main():
     print(json.dumps(["compiled", vm.digest, kind]), flush=True)
     for line in sys.stdin:
         name, args = json.loads(line)
-        result = vm(name, *args)
-        print(json.dumps([name, result], allow_nan=False), flush=True)
+        reply = stage_reply(vm, name, args)
+        print(json.dumps(reply, allow_nan=False), flush=True)
+        if reply[0] == "rejected":
+            return
 
 
 if __name__ == "__main__":

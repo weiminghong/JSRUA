@@ -10,6 +10,23 @@ import time
 from .program import transfer
 
 
+class StageRejected(ValueError):
+    """A bounded diagnostic for a failed JS call, never a worker traceback."""
+
+    _checks = {
+        "number": "nonfinite output, check numeric inputs and operations",
+        "xyz": "xyz must be a finite three-number array",
+        "transform": "use exactly one of xyz or matrix and only documented node fields",
+        "property": "property access failed, check the input structure",
+        "script": "script evaluation failed",
+    }
+
+    def __init__(self, name, code):
+        if name not in ("observe", "build", "propose", "predict", "value") or type(code) is not str:
+            raise ValueError("invalid stage diagnostic")
+        super().__init__(name + " - " + self._checks.get(code, self._checks["script"]))
+
+
 @contextmanager
 def javascript(source, kind):
     if sys.platform != "linux":
@@ -28,6 +45,8 @@ def javascript(source, kind):
 
             def call(name, *args):
                 stage, result = transfer(proc, [name, args], deadline)
+                if stage == "rejected":
+                    raise StageRejected(name, result)
                 if stage != name:
                     raise RuntimeError("unexpected stage")
                 return result

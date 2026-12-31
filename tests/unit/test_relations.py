@@ -82,6 +82,41 @@ class Relations(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         audit_scene_actions(forged,ledger)
 
+    def test_empty_selection_means_all_effects_in_both_modes(self):
+        policy = FOLLOW.replace("substeps:3", "substeps:3,requires:[]")
+        for mode, source in (("program", BUILD), ("graph", GRAPH)):
+            for measured, reason in (("{delta:1, other:2}", None),
+                                     ("{delta:1, other:null}", "missing"),
+                                     ("{effects:{delta:1, other:2}, clipped:['other']}", "clipped")):
+                with self.subTest(mode=mode, reason=reason):
+                    robot, events = Robot(), []
+                    scene = LiveScene(robot, events.append, mode)
+                    code = "function observe(){return " + measured + "}\n" + source[source.index("function build"):]
+                    scene.reconstruct(code, WINDOWS, policy)
+                    vote = scene.propose()
+                    if reason:
+                        self.assertEqual(vote["abstain"], reason)
+                        self.assertNotIn("ticket", vote)
+                    else:
+                        self.assertIn("ticket", vote)
+                        self.assertNotIn("requires", vote["intents"][0])
+                        self.assertEqual(vote["candidates"][0],
+                                         resolve(vote["intents"][0], scene.components()))
+                    self.assertFalse(robot.calls)
+                    audit_scene_actions(events, [])
+
+    def test_malformed_selection_and_noncanonical_ledger_still_fail(self):
+        for bad in ("null", "false", "0", "''", "[null]", "{}"):
+            self.scene.reconstruct(BUILD, WINDOWS, FOLLOW.replace("substeps:3", "substeps:3,requires:" + bad))
+            with self.assertRaisesRegex(ValueError, "expected measurement keys"):
+                self.scene.propose()
+        self.scene.reconstruct(BUILD, WINDOWS, FOLLOW)
+        self.scene.propose()
+        self.log[-1]["intents"][0]["requires"] = []
+        with self.assertRaises(ValueError):
+            audit_scene_actions(self.log, [])
+        self.assertFalse(self.robot.calls)
+
     def test_pose_transforms_and_guard(self):
         state=self.scene.reconstruct(BUILD,WINDOWS,FOLLOW)
         move=dict(action="move_to",arm="left",node="end",substeps=3,offset=[.02,0,0])
