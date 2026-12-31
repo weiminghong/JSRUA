@@ -21,7 +21,9 @@ def _decision_prefix(events, attempt):
         if kind == "js_program":
             recent.clear()
         elif kind == "js_dispatch":
-            recent = [*recent[-1:], event["action"]]
+            dispatched = (event["action"], event.get("nominal", event["action"]))
+        elif kind == "js_receipt" and event["complete"]:
+            recent = [*recent[-1:], dispatched]
         elif kind == "js_build":
             if builds and (event["sources"][0] != builds[-1]["sources"][0]
                            or event["record"]["action"] is None):
@@ -67,7 +69,7 @@ def scene_effect(events, ledger, attempt, policy):
         raise ValueError("need an earlier observation")
     prev, last = builds[-2:]
     if (row["checks"] is not None or last["alternatives"] or prev["alternatives"]
-            or last.get("feedback_version") != 2 or last["mode"] not in ("graph", "program")
+            or last.get("feedback_version") not in (2,3) or last["mode"] not in ("graph", "program")
             or prev["mode"] != last["mode"] or prev["sources"] != last["sources"]
             or last["sources"] != row["sources"] or source_id(policy) != row["sources"][1]):
         raise ValueError("need an unreviewed single scene and matching sources")

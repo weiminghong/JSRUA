@@ -45,9 +45,24 @@ def observed_transition(step, action, predictions, prior, current):
                 movement=motion_feedback(action, prior["arms"], current["arms"]))
 
 
-def repeated_move(recent, action):
-    """Require model review for a third identical completed pose request in one call."""
-    return action["action"] == "move_to" and recent[-2:] == [action, action]
+def endpoint_history(previous, transition):
+    """Keep one measured endpoint per arm within the three visible action edges."""
+    if not transition:
+        return {}
+    step = transition["step"]
+    action = transition["action"]
+    arm = action["arm"]
+    result = {k: v for k, v in previous.items() if k != arm and 0 < step - v["step"] < 3}
+    if action["action"] == "move_to":
+        result[arm] = dict(step=step, **transition["movement"])
+    return result
+
+
+def repeated_move(recent, action, nominal):
+    """Check both the scene goal and the actual backend command."""
+    return (action["action"] == "move_to" and len(recent) >= 2 and
+            (all(sent == action for sent, _ in recent[-2:]) or
+             all(goal == nominal for _, goal in recent[-2:])))
 
 
 @dataclass(frozen=True)

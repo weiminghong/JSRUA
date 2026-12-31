@@ -92,6 +92,10 @@ Each intent must name a CURRENT node:
 {action:"move_to",arm,node,offset,substeps}, optional quat, limit_m (EEF
 translation cap) and tip ("tcp" default or "eef"). offset is local xyz relative
 to the node, default zero. Never pass world xyz or duplicate world targets.
+Specify the desired geometric goal. The resolver uses recent measured EEF
+misses for bounded translation correction. Inspect d["nominal"] for the
+original target and d["candidates"][d["selected"]] for the command. A reached
+command does not establish contact or accuracy at the intended site.
 solveLocal(initialOffset,radius,cost) minimizes your finite cost(offset) in
 a local box and returns {offset,value}. Check residuals before proceeding.
 Other intents: {action:"set_gripper" or "release",arm,node,val,steps} or

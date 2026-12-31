@@ -93,6 +93,19 @@ The host transforms the local offset through the current part and converts
 the TCP goal to world EEF coordinates using the measured tool offset and
 optional target quaternion (wxyz). Use `tip:"eef"` for an EEF goal.
 World xyz is rejected in intents. Optional `limit_m` caps EEF translation.
+For both scene representations the resolver keeps the geometric EEF target
+as `nominal` and supplies the backend command to prediction and execution.
+Within the last three completed transitions, `state.endpoints` retains each
+arm's latest move residual (sent target minus measured endpoint) and actual
+travel. A later translation adds that residual, bounded by both the new
+nominal travel and the previous measured travel, then reapplies `limit_m`.
+It skips correction when rotating the tool would displace the tip more
+than the nominal translation. A same-arm non-move invalidates the estimate.
+Source replacement or an interruption clears the history. A reframe cannot
+advance it. Both the command and the nominal goal are checked for repetition.
+The native reach test is unchanged and uses the sent target. A bias reversal
+can increase error at the intended site. Report the distances separately.
+
 `solveLocal(initial,radius,cost)` searches a bounded 3D box for a low-cost
 offset using the policy's cost. It returns {offset,value} without certifying
 feasibility. Wrist rotation takes `rotate_wrist`, delta_yaw_deg and substeps.

@@ -23,6 +23,7 @@ from tests.unit.test_live import BUILD, GRAPH, POLICY, WINDOWS, Robot, fixture_e
 class Backend:
     def __init__(self):
         self.sensor = Robot()
+        self.poses = {side: [0,0,.8,1,0,0,0] for side in ("left", "right")}
 
     def env_steps(self):
         return self.sensor.used
@@ -49,12 +50,15 @@ class Backend:
         payload = {}
         if name == "move_to":
             move = robot.move_to(**args)
+            self.poses[move.arm] = [*move.target_xyz, *self.poses[move.arm][3:]]
             payload["log"] = dict(result=dict(plan_status="Success", final_dist_m=0.,
                                              final_eef_xyz=move.target_xyz, stop_reason="completed",
                                              executed_steps=move.actions_used, waypoints=move.waypoints))
         elif name != "view_env_state":
             raise AssertionError("unexpected primitive")
-        state = dict(robot_state={}, episode_status=dict(take_action_cnt=robot.used, step_lim=100))
+        # This synthetic tool has zero offset. Observations and receipts must agree.
+        poses = {f"{side}_{key}_pose": pose for side, pose in self.poses.items() for key in ("eef","tcp")}
+        state = dict(robot_state=poses, episode_status=dict(take_action_cnt=robot.used, step_lim=100))
         return dict(**payload, step=robot.step, state=state)
 
 

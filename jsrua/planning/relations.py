@@ -60,7 +60,30 @@ def rotation(quat):
                      [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]])
 
 
-def resolve(intent, state):
+def _bounded(delta, limit):
+    distance = np.linalg.norm(delta)
+    return delta * (limit / distance) if distance > limit else delta
+
+
+def _track(goal, start, sample, lever_change, limit):
+    """Use a local translation estimate only within the observed stroke."""
+    if not sample:
+        return goal
+    length = np.linalg.norm(goal - start)
+    if np.linalg.norm(lever_change) > length:
+        return goal
+    prior = vector(sample["remaining_m"], (3,))
+    stroke = np.linalg.norm(vector(sample["delta_m"], (3,)))
+    if not length or not stroke or not np.any(prior):
+        return goal
+    correction = _bounded(prior, min(length, stroke))
+    adjusted = goal + correction
+    if limit is not None:
+        adjusted = start + _bounded(adjusted - start, limit)
+    return adjusted
+
+
+def resolve(intent, state, *, compensate=True):
     """Convert a node-local goal to the backend's world EEF convention."""
     if type(intent) is not dict or "xyz" in intent:
         raise ValueError("expected an anchored intent")
@@ -102,20 +125,24 @@ def resolve(intent, state):
         goal = anchor + matrix[:3,:3] @ local
         tip = args.pop("tip", "tcp")
         start = vector(arm["eef_pos"], (3,))
+        lever = vector(arm["tcp_pos"], (3,)) - start
+        target_lever = lever
+        if "quat" in args:
+            target_lever = rotation(args["quat"]) @ rotation(arm["eef_quat"]).T @ lever
         if tip == "tcp":
-            lever = vector(arm["tcp_pos"], (3,)) - start
-            if "quat" in args:
-                lever = rotation(args["quat"]) @ rotation(arm["eef_quat"]).T @ lever
-            goal = goal - lever
+            goal = goal - target_lever
         elif tip != "eef":
             raise ValueError("unknown controlled point")
+        limit = None
         if "limit_m" in args:
             limit = args.pop("limit_m")
             if not number(limit) or limit <= 0:
                 raise ValueError("invalid translation limit")
-            distance = np.linalg.norm(goal - start)
-            if distance > limit:
-                goal = start + (goal - start) * (limit / distance)
+            if np.linalg.norm(goal - start) > limit:
+                goal = start + _bounded(goal - start, limit)
+        if compensate:
+            sample = state.get("endpoints", {}).get(args["arm"])
+            goal = _track(goal, start, sample, target_lever - lever, limit)
         args["xyz"] = goal.tolist()
     return command(args)
 

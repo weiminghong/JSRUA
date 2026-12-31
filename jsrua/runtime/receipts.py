@@ -4,6 +4,7 @@ Receipts belong to the evaluator. Never append them to the policy history.
 A break ends an uninterrupted run, even if the next image looks identical.
 """
 from collections.abc import Mapping
+import math
 
 
 def planned_count(command, waypoints):
@@ -152,7 +153,7 @@ def audit_scene_actions(events, ledger):
     A changed primary preference says nothing about counterfactual task success.
     A call without a complete transition is reported separately.
     """
-    from .feedback import observed_transition, repeated_move
+    from .feedback import endpoint_history, observed_transition, repeated_move
     from jsrua.planning.choice import command_echo, exceeds_reference
     from jsrua.planning.relations import NeedObservation, resolve, forecast_issue
     motions = iter(row for row in ledger if row["stateful"])
@@ -175,14 +176,20 @@ def audit_scene_actions(events, ledger):
                     and build["sources"][0] != row["sources"][0]):
                 raise ValueError("missing post-action observation")
             version = row.get("feedback_version", 1)
-            if (version not in (1, 2) or (version == 2 and "next_windows" not in row)
+            if (version not in (1, 2, 3) or (version >= 2 and "next_windows" not in row)
                     or (build and version != build.get("feedback_version", 1))):
                 raise ValueError("unexpected feedback protocol")
             state = row["record"]["state"]
             same_source = build and build["sources"][0] == row["sources"][0]
             if expected is not None and same_source:
                 step, action, predictions = expected
-                if version == 2:
+                if version == 3 and action["action"] == "move_to":
+                    native = call.get("summary", {}).get("final_eef_xyz")
+                    if native is not None:
+                        endpoint = state["arms"][action["arm"]]["eef_pos"]
+                        if not math.dist(native, endpoint) <= 1e-6:
+                            raise ValueError("endpoint differs from native measurement")
+                if version >= 2:
                     transition = observed_transition(step, action, predictions, build["record"]["state"], state)
                 else:
                     transition = _legacy_transition(step, action, predictions[0], build, state)
@@ -191,15 +198,24 @@ def audit_scene_actions(events, ledger):
                         or row["record"]["action"] != action or row["error"] != error
                         or state["forecast_error"] != error or state["last_transition"] != transition):
                     raise ValueError("forecast observation mismatch")
-            elif version == 2:
+            elif version >= 2:
                 same_frame = same_source and build["step"] == row["step"]
                 frozen = build["record"]["state"]["last_transition"] if same_frame else None
                 error = frozen["error"] if frozen else {}
                 if state["last_transition"] != frozen or row["error"] != error or state["forecast_error"] != error:
                     raise ValueError("altered transition without a motion")
-            if version == 2:
+            if version == 3:
+                previous = build["record"]["state"]["endpoints"] if same_source else {}
+                endpoints = endpoint_history(previous, state["last_transition"])
+                if state.get("endpoints") != endpoints:
+                    raise ValueError("unverified endpoint history")
+            elif "endpoints" in state:
+                raise ValueError("unexpected endpoint history")
+            if version >= 2:
                 for alternate in row["alternatives"]:
                     other = alternate["record"]["state"]
+                    if other.get("endpoints") != state.get("endpoints"):
+                        raise ValueError("alternative changed endpoint history")
                     if any(other[k] != state[k] for k in ("effects", "pixels", "clipped", "arms",
                                                           "forecast_error", "last_transition")):
                         raise ValueError("alternative changed observed evidence")
@@ -249,6 +265,9 @@ def audit_scene_actions(events, ledger):
                     raise ValueError("scene target mismatch")
             for vote in (row, *row["alternatives"]):
                 _check_vote(vote, row["candidates"], row["step"], bound=bound, reference=reference)
+            if version == 3 and row.get("nominal") != resolve(
+                    intents[row["selected"]], build["record"]["state"], compensate=False):
+                raise ValueError("nominal target mismatch")
             if row["checks"] is not None:
                 from jsrua.perception.windows import separating_sites
                 for vote in prior["votes"]:
@@ -268,6 +287,9 @@ def audit_scene_actions(events, ledger):
                 raise ValueError("unapproved dispatch")
             i = decision["selected"]
             cmd = decision["candidates"][i]
+            nominal = decision["nominal"] if version == 3 else cmd
+            if version == 3 and row.get("nominal") != nominal:
+                raise ValueError("dispatched nominal target mismatch")
             if bound:
                 try:
                     for branch in build["alternatives"]:
@@ -283,7 +305,7 @@ def audit_scene_actions(events, ledger):
                             (len(decision["candidates"])>1 and not all(vote["forecasts"]))):
                         raise ValueError("unsupported visual prediction")
             if "effects" in build["record"]["state"]:
-                if "interrupted" in build["record"]["state"] and repeated_move(recent, cmd):
+                if "interrupted" in build["record"]["state"] and repeated_move(recent, cmd, nominal):
                     raise ValueError("repeated move without review")
                 observed = build["record"]["state"]["effects"]
                 for vote in (decision, *decision["alternatives"]):
@@ -311,7 +333,7 @@ def audit_scene_actions(events, ledger):
             if "effects" in build["record"]["state"]:
                 interrupted = None
                 if row["complete"]:
-                    recent = [*recent[-1:],cmd]
+                    recent = [*recent[-1:],(cmd, nominal)]
                     expected = (row["step"], cmd, [v["forecasts"][offer["selected"]]
                                                   for v in (offer, *offer["alternatives"])])
                 elif "interrupted" in build["record"]["state"] or row["executed"] > 0:

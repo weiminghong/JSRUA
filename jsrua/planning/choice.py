@@ -251,6 +251,7 @@ def preview_offer(history, recent, evaluate, camera):
     except NeedObservation as exc:
         return intents, None, str(exc)
     (vote,), reason = compare_scenes([history], evaluate, candidates=actions, compare=compare)
-    if reason is None and repeated_move(recent, vote.action):
+    nominal = resolve(intents[vote.selected], history.records[-1]["state"], compensate=False)
+    if reason is None and repeated_move(recent, vote.action, nominal):
         reason = "repeated_move"
     return intents, vote, reason

@@ -12,7 +12,7 @@ from jsrua.perception.windows import (
 )
 from jsrua.planning.choice import ReviewRule, compare_scenes, number, preview_offer, propose_menu
 from jsrua.planning.relations import NeedObservation, resolve
-from jsrua.runtime.feedback import History, motion_feedback, observed_transition, repeated_move
+from jsrua.runtime.feedback import History, endpoint_history, motion_feedback, observed_transition, repeated_move
 from jsrua.runtime.javascript import StageRejected, javascript
 from jsrua.runtime.receipts import planned_count
 
@@ -224,7 +224,7 @@ class LiveScene:
             if step + 1 == state.step and sources == self.identity and layout == self.windows:
                 self._prior_crops = crops
         self._capture = (state.step, self.identity, self.windows, frame["crops"]) if not branches else None
-        self.log(dict(op="js_build", step=state.step, mode=self.mode, sources=self.identity, feedback_version=2,
+        self.log(dict(op="js_build", step=state.step, mode=self.mode, sources=self.identity, feedback_version=3,
                       elapsed_s=perf_counter()-started,
                       revision=self.revision+1, windows=self.windows, check_camera=self.check_camera, readout=values,
                       record=record, error=error, next_windows=windows,
@@ -262,7 +262,8 @@ class LiveScene:
         views = evidence(result["nodes"], frame["crops"])
         values = result["readout"]
         error = transition["error"] if transition else {}
-        public = dict(**measurement, nodes=result["nodes"], evidence=views,
+        endpoints = endpoint_history(rows[-1]["state"]["endpoints"] if rows else {}, transition)
+        public = dict(**measurement, nodes=result["nodes"], evidence=views, endpoints=endpoints,
                       interrupted=self.interrupted, last_transition=transition, forecast_error=error,
                       pixel_ranges=prediction_ranges(pixels, layout, windows))
         record = dict(idx=step, state=public, action=incoming)
@@ -394,7 +395,8 @@ class LiveScene:
                     reason = "ambiguous_target"
             except NeedObservation:
                 reason = "ambiguous_target"
-        if reason is None and repeated_move(self.recent, decision.action):
+        nominal = resolve(intents[decision.selected], self.history.records[-1]["state"], compensate=False)
+        if reason is None and repeated_move(self.recent, decision.action, nominal):
             reason = "repeated_move"
         self.stage = reason
         reviewed_at = perf_counter()
@@ -402,7 +404,7 @@ class LiveScene:
         effect = self._observation_effect(decision) if probe else None
         comparison_s = perf_counter() - reviewed_at if probe else 0.
         self.observation_effect = effect
-        result = dict(**asdict(decision), revision=self.revision, abstain=reason,
+        result = dict(**asdict(decision), revision=self.revision, abstain=reason, nominal=nominal,
                       observation_effect=effect,
                       initial=initial, checks=self.checks if queried else None, separating=pairs,
                       intents=intents, basis="improvement" if compare else "relation" if len(intents)==1 else "forecast",
@@ -435,8 +437,9 @@ class LiveScene:
             raise ValueError("insufficient action budget")
         # Invalidate before calling the backend, even when a caller catches an exception.
         self.ready, self.paused, self.status = False, True, "inspect_receipt"
+        nominal = resolve(pending[2], self.history.records[-1]["state"], compensate=False)
         self.log(dict(op="js_dispatch", attempt=self.attempt, revision=self.revision, step=decision.step,
-                      action=action, predicted=decision.forecasts[decision.selected]))
+                      nominal=nominal, action=action, predicted=decision.forecasts[decision.selected]))
         receipt = dispatch_choice(self.robot, decision)
         after = self.robot.state()
         waypoints = getattr(receipt, "waypoints", None)
@@ -457,7 +460,7 @@ class LiveScene:
         stopped = None
         self.interrupted = None
         if complete:
-            self.recent = [*self.recent[-1:], action]
+            self.recent = [*self.recent[-1:], (action, nominal)]
             self.previous_review = (dict(step=decision.step, views=self.checks)
                                     if self.checks is not None else None)
             self.incoming = action

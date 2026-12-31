@@ -10,6 +10,7 @@ import numpy as np
 from jsrua.planning.relations import resolve, NeedObservation
 from jsrua.planning.choice import readout_effect
 from jsrua.runtime.contrast import scene_effect
+from jsrua.runtime.feedback import endpoint_history, repeated_move
 from jsrua.runtime.receipts import audit_scene_actions
 from jsrua.scene.live import LiveScene
 from tests.isolation.mcp_probe import scene_probe
@@ -34,6 +35,21 @@ function build(frame) {
 """
 
 
+class OffsetRobot(Robot):
+    """Translation bias only. No camera or contact response is simulated."""
+    def __init__(self, biases):
+        super().__init__()
+        self.biases = biases
+
+    def state(self):
+        result = super().state()
+        if self.calls:
+            hand = result.arm("left")
+            hand.eef_pos = (np.array(self.calls[-1]) + [self.biases[self.step-1],0,0]).tolist()
+            hand.tcp_pos = (np.array(hand.eef_pos) - [0,0,.12]).tolist()
+        return result
+
+
 class Relations(unittest.TestCase):
     def setUp(self):
         self.log = []
@@ -43,6 +59,61 @@ class Relations(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.enterContext(patch("jsrua.runtime.contrast.javascript", fixture_engine))
+
+    def test_same_bias_cancels_and_a_reversal_can_double_the_miss(self):
+        for mode, source in (("program", BUILD), ("graph", GRAPH)):
+            for bias in (.003, -.003):
+                with self.subTest(mode=mode, bias=bias):
+                    robot, events = OffsetRobot([.003, bias]), []
+                    scene = LiveScene(robot, events.append, mode)
+                    scene.reconstruct(source, WINDOWS, FOLLOW)
+                    first = scene.propose()
+                    self.assertEqual(first["nominal"], first["candidates"][0])
+                    scene.perform(first["ticket"])
+                    second = scene.propose()
+                    goal = second["nominal"]["xyz"]
+                    self.assertAlmostEqual(second["candidates"][0]["xyz"][0], goal[0]-.003)
+                    scene.perform(second["ticket"])
+                    self.assertAlmostEqual(robot.state().arm("left").eef_pos[0]-goal[0], bias-.003)
+                    ledger = [dict(stateful=True, ok=True, env_steps=3, tool="move_to",
+                                   kwargs=dict(xyz=x, arm="left", substeps=3)) for x in robot.calls]
+                    self.assertEqual(len(audit_scene_actions(events, ledger)), 2)
+                    altered = deepcopy(ledger)
+                    altered[0]["summary"] = dict(final_eef_xyz=robot.calls[0])
+                    with self.assertRaisesRegex(ValueError, "native measurement"):
+                        audit_scene_actions(events, altered)
+                    for op in ("js_build", "js_dispatch", "js_decision"):
+                        corrupt = deepcopy(events)
+                        record = next(e for e in corrupt if e["op"] == op and e["step"] == 1)
+                        if op == "js_build":
+                            record["record"]["state"]["endpoints"] = {}
+                        else:
+                            record["nominal"] = first["nominal"]
+                        with self.assertRaises(ValueError):
+                            audit_scene_actions(corrupt, ledger)
+                    self.assertEqual(scene.reconstruct(source+" ", WINDOWS, FOLLOW)["endpoints"], {})
+
+    def test_correction_is_bounded_and_local_to_the_active_arm(self):
+        state = self.scene.reconstruct(BUILD, WINDOWS, FOLLOW)
+        sample = dict(step=1, delta_m=[.004,0,0], remaining_m=[.008,0,0])
+        intent = dict(action="move_to", arm="left", node="end", substeps=3, limit_m=.01)
+        start = np.array(state["arms"]["left"]["eef_pos"])
+        base = resolve(intent,state)
+        state["endpoints"] = {"right":sample}
+        self.assertEqual(resolve(intent,state), base)
+        state["endpoints"] = {"left":sample}
+        target = np.array(resolve(intent,state)["xyz"])
+        self.assertLessEqual(np.linalg.norm(target-start), .010000001)
+        self.assertLessEqual(np.linalg.norm(target-base["xyz"]), .004000001)
+        self.assertGreater(target[0], base["xyz"][0])
+        self.assertEqual(resolve(intent,state,compensate=False), base)
+        self.assertTrue(repeated_move([(base,base), (dict(base,substeps=4),base)],
+                                      dict(base,substeps=5),base))
+        tr = dict(step=2,action=dict(arm="left",action="set_gripper"))
+        self.assertEqual(endpoint_history(state["endpoints"],tr), {})
+        tr["action"]["arm"] = "right"
+        self.assertEqual(endpoint_history(state["endpoints"],tr),state["endpoints"])
+        self.assertEqual(endpoint_history(state["endpoints"],dict(tr,step=4)), {})
 
     def _pair(self, policy=FOLLOW, mode="program", source=None):
         robot, events = Robot(), []
