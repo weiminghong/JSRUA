@@ -24,6 +24,7 @@ class Backend:
     def __init__(self):
         self.sensor = Robot()
         self.miss_first = False
+        self.reject_first = False
         self.poses = {side: [0,0,.8,1,0,0,0] for side in ("left", "right")}
 
     def env_steps(self):
@@ -50,20 +51,31 @@ class Backend:
         robot = self.sensor
         payload = {}
         if name == "move_to":
-            move = robot.move_to(**args)
-            endpoint = list(move.target_xyz)
-            distance = .02 if self.miss_first and robot.step == 1 else 0.
-            endpoint[0] += distance
-            self.poses[move.arm] = [*endpoint, *self.poses[move.arm][3:]]
-            payload["log"] = dict(result=dict(plan_status="Success", success=True, final_dist_m=distance,
-                                             final_eef_xyz=endpoint, stop_reason="completed",
-                                             executed_steps=move.actions_used, waypoints=move.waypoints))
+            if self.reject_first and robot.step == 0:
+                robot.path_length = 0
+                robot.move_to(**args)
+                robot.path_length = None
+                payload["log"] = dict(result=dict(plan_status="Fail", success=False,
+                                                 stop_reason="plan_failed", executed_steps=0))
+            else:
+                move = robot.move_to(**args)
+                endpoint = list(move.target_xyz)
+                distance = .02 if self.miss_first and robot.step == 1 else 0.
+                endpoint[0] += distance
+                self.poses[move.arm] = [*endpoint, *self.poses[move.arm][3:]]
+                payload["log"] = dict(result=dict(plan_status="Success", success=True, final_dist_m=distance,
+                                                 final_eef_xyz=endpoint, stop_reason="completed",
+                                                 executed_steps=move.actions_used, waypoints=move.waypoints))
         elif name != "view_env_state":
             raise AssertionError("unexpected primitive")
         # This synthetic tool has zero offset. Observations and receipts must agree.
         poses = {f"{side}_{key}_pose": pose for side, pose in self.poses.items() for key in ("eef","tcp")}
         state = dict(robot_state=poses, episode_status=dict(take_action_cnt=robot.used, step_lim=100))
         return dict(**payload, step=robot.step, state=state)
+
+
+TEST_POLICY = POLICY.replace("h.measurements.at(-1).delta",
+    "(h.records.at(-1).state.interrupted?.stop === 'plan_failed' ? -.01 : h.measurements.at(-1).delta)")
 
 
 def cell(build, mode="program"):
@@ -75,7 +87,7 @@ def cell(build, mode="program"):
     refresh = "        s.reconstruct(source, windows, policy)" if mode == "snapshot" else ""
     return f"""def run(robo):
     s=robo.scene
-    source,windows,policy = {build!r},{WINDOWS!r},{POLICY!r}
+    source,windows,policy = {build!r},{WINDOWS!r},{TEST_POLICY!r}
     s.reconstruct(source, windows, policy)
     for _ in range(2):
         d=s.propose()
@@ -83,7 +95,7 @@ def cell(build, mode="program"):
 {refresh}
         assert s.components()["status"]=="ready"
         if not r["receipt"]["reached"]:
-            assert s.components()["interrupted"]["executed"]>0
+            assert s.components()["interrupted"]["executed"]==r["receipt"]["actions_used"]
     print("two moves")
 """
 
@@ -97,16 +109,16 @@ def fixed_transport(source, callbacks, timeout, *, on_compiled):
     snapshot = source == cell(BUILD, "snapshot")
     build = BUILD if snapshot else {cell(BUILD): BUILD, cell(GRAPH): GRAPH}[source]
     on_compiled(source.encode())
-    dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
+    dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, TEST_POLICY], {}])
     for _ in range(2):
         offer = dispatch(callbacks, ["scene.propose", [], {}])
         result = dispatch(callbacks, ["scene.perform", [offer["ticket"]], {}])
         if snapshot:
-            dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
+            dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, TEST_POLICY], {}])
         scene = dispatch(callbacks, ["scene.components", [], {}])
         assert scene["status"] == "ready"
         if not result["receipt"]["reached"]:
-            assert scene["interrupted"]["executed"] > 0
+            assert scene["interrupted"]["executed"] == result["receipt"]["actions_used"]
     return "two moves\n"
 
 
@@ -145,11 +157,18 @@ class Integrated(unittest.TestCase):
         for mode in ("program", "graph"):
             self.run_case(mode, miss_first=True)
 
-    def run_case(self, mode, blocked=False, path_length=None, miss_first=False):
+    def test_native_rejection_then_revised_proposal(self):
+        for mode in ("program", "graph"):
+            self.run_case(mode, reject_first=True)
+
+    def run_case(self, mode, blocked=False, path_length=None, miss_first=False, reject_first=False):
         from pyrualean.arms import ArmToolkit
         from pyrualean.robotwin import RobotwinRobot
         backend = Backend()
         backend.miss_first = miss_first
+        backend.reject_first = reject_first
+        if reject_first:
+            backend.sensor.pixels[1] = backend.sensor.pixels[0]
         backend.sensor.path_length = path_length
         robot = RobotwinRobot(backend, primitives="no-vla")
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -191,26 +210,29 @@ class Integrated(unittest.TestCase):
                 return
             self.assertEqual(result.get("stdout"), "two moves\n", result)
             self.assertEqual(tool._program_evidence["compiled"], code.encode())
-            self.assertEqual(result["env_steps"], 2 * (path_length or 3))
+            self.assertEqual(result["env_steps"], (2-int(reject_first)) * (path_length or 3))
             self.assertEqual(result["scene_update"]["step"], 2)
             effect = result["scene_update"]["observation_effect"]
-            if mode == "snapshot" or miss_first:
+            if mode == "snapshot" or miss_first or reject_first:
                 self.assertIsNone(effect)
             else:
                 self.assertEqual(effect["step"], 1)
                 self.assertEqual(effect["status"], "compared")
                 self.assertEqual(effect["command_fields"], ["xyz"])
-            self.assertEqual([r["kwargs"]["xyz"][0] for r in result["primitive_calls"]
-                              if r["tool"] == "move_to"], [.01,-.01])
+            targets = [r["kwargs"]["xyz"][0] for r in result["primitive_calls"] if r["tool"] == "move_to"]
+            self.assertEqual(len(targets), 2)
+            self.assertAlmostEqual(targets[0], .01, places=14)
+            self.assertAlmostEqual(targets[1], -.01, places=14)
             rows = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual([r["step"] for r in rows if r["op"] == "js_build"], [0,1,2])
             self.assertEqual([r["selected"] for r in rows if r["op"] == "js_decision"], [1,0])
             ledger = [r.to_dict() for r in robot._ledger.records]
             audit = audit_scene_actions(rows, ledger)
             self.assertEqual([r["step"] for r in audit], [0,1])
-            self.assertEqual([r["complete"] for r in audit], [not miss_first, True])
+            self.assertEqual([r["complete"] for r in audit], [not (miss_first or reject_first), True])
+            self.assertEqual([r["step"] for r in rows if r.get("after_rejection")], [1] if reject_first else [])
             self.assertEqual([r["step"] for r in rows if r.get("after_miss")], [1] if miss_first else [])
-            self.assertEqual([r["planned"] for r in audit], [path_length or 3]*2)
+            self.assertEqual([r["planned"] for r in audit], [0,3] if reject_first else [path_length or 3]*2)
             with self.assertRaises(ValueError):
                 audit_scene_actions([dict(e,waypoints=0) if e["op"]=="js_receipt" else e
                                      for e in rows], ledger)

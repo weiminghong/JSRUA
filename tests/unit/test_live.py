@@ -647,6 +647,84 @@ class Loop(unittest.TestCase):
         robot.state, robot.move_to = measured, miss
         return ledger
 
+    def rejected_path(self, **changes):
+        robot, ledger = self.robot, []
+        robot.path_length = 0
+        robot.pixels = [3]*4
+        move = robot.move_to
+        def reject(**args):
+            result = move(**args)
+            result.planned = result.reached = False
+            result.stop_reason = "plan_failed"
+            for key, value in changes.items():
+                setattr(result, key, value)
+            ledger.append(dict(stateful=True, tool="move_to", kwargs=args, ok=True,
+                               env_steps=0, summary=dict(success=False, plan_status="Fail",
+                                                        executed_steps=0, stop_reason="plan_failed")))
+            return result
+        robot.move_to = reject
+        return ledger
+
+    def test_retained_scene_no_edge_or_retry(self):
+        ledger = self.rejected_path()
+        start = self.build()
+        ticket = self.scene.propose()["ticket"]
+        result = self.scene.perform(ticket)
+        self.assertFalse(result["receipt"].planned)
+        current = self.scene.components()
+        self.assertEqual(current["readout"], start["readout"])
+        self.assertIsNone(current["last_transition"])
+        self.assertIsNone(current["interrupted"]["observed"])
+        with self.assertRaises(ValueError):
+            self.scene.perform(ticket)
+        self.assertEqual(self.scene.propose()["abstain"], "rejected_pose")
+        self.assertEqual(len(self.robot.calls), 1)
+        self.assertFalse(audit_scene_actions(self.log, ledger)[0]["complete"])
+        for field, value in (("plan_status","Success"),("success",True),("executed_steps",1)):
+            bad = deepcopy(ledger)
+            bad[0]["summary"][field] = value
+            with self.assertRaisesRegex(ValueError, "rejection"):
+                audit_scene_actions(self.log, bad)
+        for field, value in (("after_rejection",False),("readout",{}),("sources",[])):
+            bad = deepcopy(self.log)
+            next(r for r in bad if r.get("after_rejection"))[field] = value
+            with self.assertRaises(ValueError):
+                audit_scene_actions(bad, ledger)
+
+    def test_rejection_requires_exact_evidence(self):
+        for variant in ("rgb","depth","arm","planned","terminated","stop","waypoints"):
+            robot, log = Robot(), []
+            self.robot = robot
+            changes = {"planned":dict(planned=True), "terminated":dict(terminated=True),
+                       "stop":dict(stop_reason="cancelled"), "waypoints":dict(waypoints=1)}
+            self.rejected_path(**changes.get(variant, {}))
+            scene = LiveScene(robot, log.append)
+            scene.reconstruct(BUILD, WINDOWS, POLICY)
+            ticket = scene.propose()["ticket"]
+            if variant == "rgb":
+                robot.pixels[1] = 1
+            if variant == "depth":
+                robot.invalid = True
+            if variant == "arm":
+                original = robot.state
+                def changed():
+                    state = original()
+                    state.arm("right").gripper = .9
+                    return state
+                robot.state = changed
+            self.assertEqual(scene.perform(ticket)["scene"]["status"], "inspect_receipt", variant)
+            with self.assertRaises(ValueError):
+                scene.propose()
+
+    def test_two_rejections_stop(self):
+        ledger = self.rejected_path()
+        self.build(policy=POLICY.replace("h.measurements.at(-1).delta",
+            "(h.records.at(-1).state.interrupted ? -.01 : .01)"))
+        for status in ("ready","inspect_receipt"):
+            result = self.scene.perform(self.scene.propose()["ticket"])
+            self.assertEqual(result["scene"]["status"], status)
+        self.assertEqual([r["executed"] for r in audit_scene_actions(self.log,ledger)], [0,0])
+
     def test_miss_rebuilds_both_modes_once_without_acting_or_scoring(self):
         for mode, source in (("program", BUILD), ("graph", GRAPH)):
             robot, log = Robot(), []

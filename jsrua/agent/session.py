@@ -153,7 +153,10 @@ One ticket permits one primitive. Inspect the receipt and scene status before
 continuing. Only scene status "ready" permits another proposal. It describes
 the current observation, never motion success. If a full path missed its
 target and the new scene is ready, inspect s.components()["interrupted"]
-and the measured pose before deciding again. Other stops end the program.
+and the measured pose before deciding again. A zero-step plan_failed may
+also leave status ready after unchanged inputs are verified. Check interrupted
+and propose a different action or stop. Repeating that pose is blocked.
+Other stops end the program.
 After two consecutive identical completed move_to commands a third identical
 request in one run returns repeated_move without a ticket. Inspect feedback.
 End the episode with one finish tool call. Supply both status (success,

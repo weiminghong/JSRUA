@@ -14,7 +14,7 @@ from jsrua.planning.choice import ReviewRule, compare_scenes, number, preview_of
 from jsrua.planning.relations import NeedObservation, resolve
 from jsrua.runtime.feedback import History, endpoint_history, motion_feedback, observed_transition, repeated_move
 from jsrua.runtime.javascript import StageRejected, javascript
-from jsrua.runtime.receipts import measured_miss, planned_count
+from jsrua.runtime.receipts import measured_miss, planned_count, retained_record, same_pose
 
 
 def source_id(text):
@@ -131,6 +131,7 @@ class LiveScene:
         self.incoming = self.forecast = self.origin = None
         self.paused = False
         self.restarted = False
+        self.rejected = None
         self.branches = ()
         self.checks = None
         self.previous_review = None
@@ -143,6 +144,7 @@ class LiveScene:
 
     def begin(self):
         self.recent.clear()
+        self.rejected = None
         self.restarted = False
         self.observation_effect = None
         self.paused = False
@@ -408,6 +410,8 @@ class LiveScene:
         nominal = resolve(intents[decision.selected], self.history.records[-1]["state"], compensate=False)
         if reason is None and repeated_move(self.recent, decision.action, nominal):
             reason = "repeated_move"
+        if reason is None and same_pose(self.rejected, decision.action, self.history.records[-1]["state"]["arms"]):
+            reason = "rejected_pose"
         self.stage = reason
         reviewed_at = perf_counter()
         probe = reason is None and not queried and self._prior_crops is not None
@@ -430,6 +434,44 @@ class LiveScene:
             self.pending = ticket, decision, deepcopy(intents[decision.selected]), self.revision, predictions
             result["ticket"] = ticket
         return deepcopy(result)
+
+    def _retain_unmoved(self, after, receipt):
+        """Revalidate the exact input without treating a planner call as motion."""
+        started = perf_counter()
+        action = self.interrupted["action"]
+        if (action["action"] != "move_to" or self.source is None or not self._capture
+                or self.rejected or receipt.stop_reason != "plan_failed"
+                or receipt.planned is not False or receipt.reached is not False
+                or receipt.arm != action["arm"] or list(receipt.target_xyz) != action["xyz"]
+                or receipt.waypoints != 0 or receipt.terminated or receipt.truncated
+                or after.terminated or after.truncated or after.actions_left <= 0):
+            return False
+        step, sources, layout, crops = self._capture
+        previous = self.history.records[-1]["state"]
+        if step + 1 != after.step or sources != self.identity:
+            return False
+        try:
+            frame = capture(self.robot, after, layout)
+        except Exception:
+            return False
+        if frame["arms"] != previous["arms"] or frame["crops"] != crops:
+            return False
+        record = retained_record(previous, self.interrupted)
+        values = self.history.observations[-1]
+        self.log(dict(op="js_build", step=after.step, mode=self.mode, sources=sources,
+                      feedback_version=3, after_miss=False, after_rejection=True,
+                      elapsed_s=perf_counter()-started, revision=self.revision+1,
+                      windows=layout, check_camera=self.check_camera, readout=values,
+                      record=record, error={}, next_windows=self.windows, alternatives=[]))
+        self.history = History((values,), (record,))
+        self.branches, self.checks = (self.history,), None
+        self.origin = (after.step, self.origin[1], self.origin[2], None, None)
+        self._capture = (after.step, sources, layout, crops)
+        self._prior_crops = self.observation_effect = self.previous_review = None
+        self.rejected, self.last_error, self.stage = action, {}, None
+        self.revision += 1
+        self.ready, self.paused, self.status = True, False, "ready"
+        return True
 
     def perform(self, ticket):
         from jsrua.backends.pyrua.program import dispatch_choice
@@ -478,6 +520,7 @@ class LiveScene:
         self.interrupted = None
         if complete:
             self.restarted = False
+            self.rejected = None
             self.recent = [*self.recent[-1:], (action, nominal)]
             self.previous_review = (dict(step=decision.step, views=self.checks)
                                     if self.checks is not None else None)
@@ -512,6 +555,9 @@ class LiveScene:
                                     stop=receipt.stop_reason, movement=movement,
                                     before=previous["effects"], observed=stopped)
             self.log(dict(op="js_stop_observation", attempt=self.attempt, **self.interrupted))
+            if (type(receipt.actions_used) is int and receipt.actions_used == 0
+                    and state.take_action_cnt == after.take_action_cnt and self._retain_unmoved(after, receipt)):
+                return dict(scene=self.summary(), receipt=receipt, stopped=None)
             self.stage = "inspect incomplete motion and reconstruct in a new program"
             self.history, self.memory, self.nodes = None, None, {}
             self.origin = self.forecast = self.incoming = None

@@ -214,6 +214,15 @@ for the interrupted forecast. A second consecutive miss in the program,
 incomplete path, absent measurement or terminal state requires stopping.
 The ledger records `after_miss` on the new build and checks the native receipt.
 
+For a rejected `move_to` plan with zero waypoints and zero executed steps,
+the host can revalidate a single interpretation by checking both arms and
+recapturing the identical calibrated RGB-D crops. It retains the readout,
+nodes and memory without advancing the estimator. It starts a fresh history
+with `after_rejection` in the ledger, no motion edge and no prediction score.
+The caller can request a different action. A second consecutive rejection
+ends the program. Substep changes and quaternion sign flips do not change
+the rejected pose. Every attempt consumes its normal primitive allowance.
+
 By default, a strict disagreement triggers an optional reserved camera query
 at the same time index. Each pair with different preferred commands needs
 a common site consistent with depth in one branch and predicted in free

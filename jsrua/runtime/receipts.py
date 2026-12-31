@@ -184,6 +184,43 @@ def _verify_restart(build, row, receipt, call, interrupted):
         raise ValueError("unverified restart after missed endpoint")
 
 
+def same_pose(rejected, command, arms):
+    """A different path length or quaternion sign is not a different goal."""
+    if not rejected or command["action"] != "move_to" or rejected["arm"] != command["arm"]:
+        return False
+    default = arms[command["arm"]]["eef_quat"]
+    a, b = (c.get("quat", default) for c in (rejected, command))
+    return (math.dist(rejected["xyz"], command["xyz"]) <= 1e-9
+            and min(math.dist(a,b), math.dist(a,[-x for x in b])) <= 1e-9)
+
+
+def retained_record(previous, interrupted):
+    # No new action edge, endpoint, forecast score or estimator sample.
+    state = dict(previous, interrupted=interrupted, last_transition=None,
+                 forecast_error={}, endpoints={})
+    return dict(idx=interrupted["step"], action=None, state=state)
+
+
+def _verify_rejection(build, row, receipt, call, interrupted):
+    from .feedback import motion_feedback
+    cmd = interrupted["action"]
+    previous = build["record"]["state"]
+    native = call.get("summary", {})
+    if (build["mode"] not in ("graph", "program") or build["alternatives"]
+            or any(row[k] != build[k] for k in ("mode","sources","windows","next_windows",
+                                               "check_camera","readout","alternatives"))
+            or row["step"] != build["step"] + 1 or row["step"] != receipt["step"]
+            or row["record"] != retained_record(previous, interrupted)
+            or interrupted["movement"] != motion_feedback(cmd, previous["arms"], previous["arms"])
+            or cmd["action"] != "move_to" or receipt["stop"] != "plan_failed"
+            or receipt["executed"] != 0 or receipt["waypoints"] != 0
+            or native.get("plan_status") != "Fail" or native.get("success") is not False
+            or native.get("stop_reason") != "plan_failed"
+            or type(native.get("executed_steps")) is not int or native["executed_steps"] != 0):
+        raise ValueError("unverified planning rejection")
+    return cmd
+
+
 def audit_scene_actions(events, ledger):
     """Join host reviews to the full native ledger, never to truncated MCP feedback.
 
@@ -200,6 +237,7 @@ def audit_scene_actions(events, ledger):
     revision = last = 0
     build = expected = stop = interrupted = bound = None
     held = None
+    rejected = None
     restarted = False
     for row in events:
         op = row["op"]
@@ -209,6 +247,7 @@ def audit_scene_actions(events, ledger):
             recent.clear()
             decision = None
             held, restarted = None, False
+            rejected = None
         elif op == "js_build":
             if active or prior or row["revision"] != revision + 1:
                 raise ValueError("incomplete transition or revision gap")
@@ -224,9 +263,14 @@ def audit_scene_actions(events, ledger):
             state = row["record"]["state"]
             if build and ("after_miss" in build) != ("after_miss" in row):
                 raise ValueError("changed restart protocol")
-            if row.get("after_miss", False) is not (held is not None):
+            rejection = row.get("after_rejection", False)
+            if (type(rejection) is not bool or rejection and (not held or rejected or version != 3)
+                    or row.get("after_miss", False) is not (held is not None and not rejection)):
                 raise ValueError("missing or unexpected restart")
-            if held is not None:
+            if rejection:
+                rejected = _verify_rejection(build, row, held, call, interrupted)
+                held = None
+            elif held is not None:
                 if restarted or version != 3:
                     raise ValueError("consecutive or unsupported restart")
                 _verify_restart(build, row, held, call, interrupted)
@@ -356,6 +400,8 @@ def audit_scene_actions(events, ledger):
                             (len(decision["candidates"])>1 and not all(vote["forecasts"]))):
                         raise ValueError("unsupported visual prediction")
             if "effects" in build["record"]["state"]:
+                if rejected and same_pose(rejected, cmd, build["record"]["state"]["arms"]):
+                    raise ValueError("repeated rejected pose")
                 if "interrupted" in build["record"]["state"] and repeated_move(recent, cmd, nominal):
                     raise ValueError("repeated move without review")
                 observed = build["record"]["state"]["effects"]
@@ -385,6 +431,7 @@ def audit_scene_actions(events, ledger):
                 interrupted = None
                 if row["complete"]:
                     restarted = False
+                    rejected = None
                     recent = [*recent[-1:],(cmd, nominal)]
                     expected = (row["step"], cmd, [v["forecasts"][offer["selected"]]
                                                   for v in (offer, *offer["alternatives"])])
