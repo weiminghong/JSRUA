@@ -39,6 +39,9 @@ observe runs in its own fresh JS context on only the current named crops.
 Return a flat dictionary of 1-6 numeric visual measurements of the manipulated
 object's motion or observable interaction with its surroundings. Choose the
 measurements yourself. Keep their meanings stable and use null for unknowns.
+Write how to recover the facts your control depends on from each new image.
+Use them in build or propose when they affect a target or its validity.
+Returning measurements in readout alone does not update any node.
 Choose cues that could distinguish the consequences of your alternatives,
 including an observable interaction when motion alone is uninformative.
 Keep genuine no-change predictions. Do not encode a preference in a sensor.
@@ -71,9 +74,11 @@ Each disagreeing pair needs a shared site geometrically consistent in one
 interpretation and in measured free space in the other. A foreground surface,
 mixed depth or missing pixels cannot distinguish the pair. No site proves contact.
 
-Define propose(h,alternatives) in policy. h.measurements is the last
-up to four readouts. h.records has aligned {idx,action,state} with arms, nodes
-and evidence plus forecast_error. Each named node has parent, matrix (world column-major), bounds
+Define propose(h,alternatives) in policy. h.measurements has up to four readouts.
+h.measurements.at(-1) is the latest. h.records has aligned {idx,action,state}.
+h.records.at(-1).state has arms.left and arms.right (eef_pos, tcp_pos,
+eef_quat, gripper), effects, nodes, evidence and forecast_error.
+Each named node has parent, matrix (world column-major), bounds
 (local min/max or null), site. Author local frames and relations yourself.
 Return one intent for a geometric goal. It must name a CURRENT node:
 {action:"move_to",arm,node,offset,substeps}, optional quat, limit_m (EEF
@@ -112,8 +117,13 @@ state.interrupted holds any immediately preceding incomplete attempt with
 action, executed count, movement and optional visual observation at the stop.
 Keep this separate from completed predictions. Check the step before use.
 The stages run independently. No shared globals across calls.
-Inspect s.components(). Use d=s.propose(), inspect predictions and scores,
-then s.perform(d["ticket"]) only if appropriate. Unresolved ties, command_echo, missing evidence and
+Inspect s.components(). Use d=s.propose(). Before s.perform(d["ticket"]),
+check the choice and optional d.get("observation_effect"). When compared,
+the same code ran with previous crops and current robot state. changed_effects
+lists measurements that differed. command_fields lists changed command fields
+([] means identical, null means the prior view gave no command). Check whether
+your decision should depend on these measurements. Keep a valid static target.
+Revise or pause if the basis for acting is lost. Unresolved ties, command_echo, missing evidence and
 unresolved disagreement produce no ticket. Inspect d["abstain"] and s.components().
 One ticket permits one primitive. Inspect the receipt and scene status before
 continuing. Re-propose after each motion. End the program on incomplete motion.

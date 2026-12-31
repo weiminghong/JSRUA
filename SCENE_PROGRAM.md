@@ -115,6 +115,24 @@ A transformed command or constant observer
 can still be uninformative. Compare predictions with persistence and inspect
 the actual images before claiming object tracking or contact.
 
+Before dispatch, a proposal can include `observation_effect`. A comparison
+reuses the previous calibrated crops with the current arm state, action,
+pre-build memory and program. The isolated runtime recomputes the readout,
+motion residuals, nodes and decision. Only the current frame can yield a
+ticket. The comparison cannot trigger camera reads, update memory or act.
+It uses additional CPU time, recorded as `comparison_s`.
+
+For `status="compared"`, inspect the step, changed effect keys, node change
+flag, prior stop reason and exact command field differences. For moves of
+the same arm, `delta_m` is current minus previous-image EEF target.
+An unchanged command can be appropriate. An unavailable comparison or a
+withheld prior command gives no command comparison. A program summary can
+carry the last proposal's report, indexed by its pre-action step.
+Only consecutive, single-interpretation observations with unchanged source
+and crop layout are eligible. Reframing or an extra review skips the check.
+The difference measures program sensitivity. It does not certify object
+identity, correctness or a causal effect on task success.
+
 Before it rebuilds the scene, `build` receives `frame.last_transition`.
 It is null initially. The policy receives the same record through
 `state.last_transition`. It contains step, action, before, predicted,

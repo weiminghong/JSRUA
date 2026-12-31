@@ -159,6 +159,13 @@ class Integrated(unittest.TestCase):
             self.assertEqual(tool._program_evidence["compiled"], code.encode())
             self.assertEqual(result["env_steps"], 2 * (path_length or 3))
             self.assertEqual(result["scene_update"]["step"], 2)
+            effect = result["scene_update"]["observation_effect"]
+            if mode == "snapshot":
+                self.assertIsNone(effect)
+            else:
+                self.assertEqual(effect["step"], 1)
+                self.assertEqual(effect["status"], "compared")
+                self.assertEqual(effect["command_fields"], ["xyz"])
             self.assertEqual([r["kwargs"]["xyz"][0] for r in result["primitive_calls"]
                               if r["tool"] == "move_to"], [.01,-.01])
             rows = [json.loads(line) for line in log.read_text().splitlines()]

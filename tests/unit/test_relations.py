@@ -85,6 +85,64 @@ class Relations(unittest.TestCase):
         self.assertNotEqual(effect["action"], effect["fixed_intent_action"])
         self.assertTrue(effect["menu_changed"])
         self.assertFalse(effect["command_changed"])
+        live = next(e["observation_effect"] for e in events
+                    if e["op"] == "js_decision" and e["attempt"] == 2)
+        self.assertTrue(live["nodes_changed"])
+        self.assertEqual(live["command_fields"], [])
+
+    def test_preflight_reads_no_new_sensor_and_only_commits_current_memory(self):
+        for mode, source in (("graph", GRAPH), ("program", BUILD)):
+            robot, events = Robot(), []
+            scene = LiveScene(robot, events.append, mode)
+            scene.reconstruct(source, WINDOWS, FOLLOW)
+            offer = scene.propose()
+            self.assertIsNone(offer["observation_effect"])
+            scene.perform(offer["ticket"])
+            saved = deepcopy((scene.memory, scene.history, scene.nodes, scene.windows))
+            with patch.object(robot, "image", side_effect=AssertionError), \
+                    patch.object(robot, "depth", side_effect=AssertionError):
+                vote = scene.propose()
+            effect = vote["observation_effect"]
+            self.assertEqual(effect["step"], 1)
+            self.assertEqual(effect["status"], "compared")
+            self.assertEqual(effect["changed_effects"], ["delta"])
+            self.assertEqual(effect["command_fields"], ["xyz"])
+            self.assertAlmostEqual(effect["delta_m"][0], -.02)
+            self.assertEqual((scene.memory, scene.history, scene.nodes, scene.windows), saved)
+            self.assertEqual(scene.queries, 0)
+            self.assertEqual(len(robot.calls), 1)
+            self.assertEqual(sum(e["op"] == "js_build" for e in events), 2)
+            scene.perform(vote["ticket"])
+            self.assertAlmostEqual(robot.calls[-1][0], -.01)
+            self.assertEqual(scene.summary()["observation_effect"], effect)
+
+    def test_old_view_request_cannot_reframe_or_take_the_ticket(self):
+        policy = FOLLOW.replace("return {", """
+            if (h.records.at(-1).idx && h.effects.at(-1).delta > 0)
+                return {look:{v:["head",0,0,1,1]}}
+            return {""")
+        self.scene.reconstruct(BUILD, WINDOWS, policy)
+        self.scene.perform(self.scene.propose()["ticket"])
+        vote = self.scene.propose()
+        self.assertEqual(vote["observation_effect"]["prior_stop"], "look_requested")
+        self.assertIsNone(vote["observation_effect"]["command_fields"])
+        self.assertEqual(self.scene.windows, WINDOWS)
+        self.assertEqual(self.scene.queries, 0)
+        self.scene.perform(vote["ticket"])
+        self.assertEqual(len(self.robot.calls), 2)
+
+    def test_previous_view_failure_is_not_reported_as_a_static_command(self):
+        code = BUILD.replace("const root =", """
+            if (frame.step && frame.effects.delta>0) return {root:new THREE.Group(),readout:{}}
+            const root =""")
+        self.scene.reconstruct(code, WINDOWS, FOLLOW)
+        self.scene.perform(self.scene.propose()["ticket"])
+        offer = self.scene.propose()
+        self.assertEqual(offer["observation_effect"], {"status":"unavailable","step":1})
+        self.assertIsNone(self.scene.stage)
+        self.assertIn("ticket", offer)
+        self.scene.reconstruct(code + " ", WINDOWS, FOLLOW)
+        self.assertIsNone(self.scene.propose()["observation_effect"])
 
     def test_transition_change_recomputed_without_replaying_motion(self):
         policy = FOLLOW.replace("return {", """

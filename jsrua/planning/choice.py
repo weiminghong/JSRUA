@@ -7,8 +7,9 @@ callback gets a live robot or a task-specific scoring function.
 from copy import deepcopy
 from dataclasses import dataclass
 
-from jsrua.runtime.feedback import History
-from .relations import command, forecast_issue, number
+from jsrua.perception.windows import check_windows
+from jsrua.runtime.feedback import History, repeated_move
+from .relations import NeedObservation, command, forecast_issue, number, resolve
 
 
 @dataclass(frozen=True)
@@ -215,3 +216,20 @@ def compare_scenes(histories, evaluate, *, candidates):
     if len({d.selected for d in decisions}) != 1:
         return decisions, "disagreement"
     return decisions, None
+
+
+def preview_offer(history, recent, evaluate, camera):
+    """Evaluate a single interpretation without a ticket, a new image or a robot."""
+    intents, look = propose_menu([history], evaluate)
+    if not intents:
+        if look is not None:
+            check_windows(look, camera)
+        return intents, None, "look_requested" if look is not None else "review_required"
+    try:
+        actions = [resolve(i, history.records[-1]["state"]) for i in intents]
+    except NeedObservation as exc:
+        return intents, None, str(exc)
+    (vote,), reason = compare_scenes([history], evaluate, candidates=actions)
+    if reason is None and repeated_move(recent, vote.action):
+        reason = "repeated_move"
+    return intents, vote, reason

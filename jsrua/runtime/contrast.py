@@ -6,10 +6,9 @@ from dataclasses import asdict
 import json
 import numpy as np
 
-from jsrua.perception.windows import check_windows
-from jsrua.planning.choice import compare_scenes, propose_menu
+from jsrua.planning.choice import preview_offer
 from jsrua.planning.relations import NeedObservation, resolve
-from .feedback import History, observed_transition, repeated_move
+from .feedback import History, observed_transition
 from .javascript import javascript
 from .receipts import audit_scene_actions
 
@@ -52,22 +51,6 @@ def _stale_scene(history):
                    (*history.records[:-1], dict(row, state=state)))
 
 
-def _offer(history, recent, evaluate, camera):
-    intents, look = propose_menu([history], evaluate)
-    if not intents:
-        if look is not None:
-            check_windows(look, camera)
-        return intents, None, "look_requested" if look is not None else "review_required"
-    try:
-        actions = [resolve(i, history.records[-1]["state"]) for i in intents]
-    except NeedObservation as exc:
-        return intents, None, str(exc)
-    (vote,), reason = compare_scenes([history], evaluate, candidates=actions)
-    if reason is None and repeated_move(recent, vote.action):
-        reason = "repeated_move"
-    return intents, vote, reason
-
-
 def scene_effect(events, ledger, attempt, policy):
     """One-step diagnostic on an executed decision. No ticket, motion or score rollout.
 
@@ -93,12 +76,12 @@ def scene_effect(events, ledger, attempt, policy):
     history = History(tuple(b["readout"] for b in builds), tuple(b["record"] for b in builds))
     held = _stale_scene(history)
     with javascript(policy, "policy") as evaluate:
-        intents, vote, reason = _offer(history, recent, evaluate, last["check_camera"])
+        intents, vote, reason = preview_offer(history, recent, evaluate, last["check_camera"])
         if reason or intents != row["intents"] or any(
                 json.loads(json.dumps(row[k])) != json.loads(json.dumps(v))
                 for k, v in asdict(vote).items()):
             raise ValueError("could not reproduce factual decision")
-        menu, alternative, stop = _offer(held, recent, evaluate, last["check_camera"])
+        menu, alternative, stop = preview_offer(held, recent, evaluate, last["check_camera"])
     try:
         fixed = resolve(intents[vote.selected], held.records[-1]["state"])
         blocked = None
