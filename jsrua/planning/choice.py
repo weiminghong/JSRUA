@@ -6,6 +6,7 @@ callback gets a live robot or a task-specific scoring function.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+import math
 
 from jsrua.perception.windows import check_windows
 from jsrua.runtime.feedback import History, repeated_move
@@ -56,6 +57,11 @@ def context(history, mode):
             "edges": list(graph.edges), "incoming": graph.start["action"]}
 
 
+def exceeds_reference(score, reference):
+    """Roundoff at the scale of the two utilities cannot authorize a move."""
+    return score > reference and score - reference > 8 * max(math.ulp(score), math.ulp(reference))
+
+
 @dataclass(frozen=True)
 class Decision:
     step: int
@@ -65,6 +71,11 @@ class Decision:
     selected: int
     tied: bool
     without: dict
+    reference_score: float | None = None
+
+    @property
+    def improves(self):
+        return self.reference_score is None or exceeds_reference(self.scores[self.selected], self.reference_score)
 
     @property
     def action(self):
@@ -82,7 +93,7 @@ def command_echo(actions, forecasts):
     return any(v in targets for v in varying)
 
 
-def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
+def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True, compare=False):
     """evaluate runs each stage in a fresh process. Utility sees no action,
     ordinal, other candidate, private result, or cumulative execution budget.
     """
@@ -102,10 +113,11 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
     effects = history.records[-1]["state"].get("effects")
     current = effects if effects is not None else history.observations[-1]
     predictions = tuple(call("predict", a) for a in actions)
-    if len(actions) == 1 and predictions == (None,):
+    needs_value = compare or len(actions) > 1
+    if not needs_value and predictions == (None,):
         predictions = ({},)
     for p in predictions:
-        if type(p) is not dict or not int(len(actions) > 1) <= len(p) <= 6 or not set(p) <= set(current):
+        if type(p) is not dict or not int(needs_value) <= len(p) <= 6 or not set(p) <= set(current):
             raise ValueError("forecast outside measured fields")
         if p.keys() != predictions[0].keys() or not all(v is None or number(v) for v in p.values()):
             raise ValueError("incomparable forecasts")
@@ -127,9 +139,12 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         best = max(values)
         return values, values.index(best), values.count(best) > 1
 
-    if len(actions) == 1:
+    if not needs_value:
         return Decision(history.records[-1]["idx"], actions, predictions, (0.,), 0, False, {})
     scores, winner, tied = rank(predictions)
+    # The reference is a measurement vector, never a command. Equal vectors
+    # use the same score even if the model's utility is nondeterministic.
+    reference = utility({k: current[k] for k in predictions[0]}) if compare else None
     # Replace one varying readout with its measured value in every branch.
     # A tie is recorded separately from a strict change of preference.
     without = {}
@@ -140,7 +155,7 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         values, pick, draw = rank(alt)
         without[key] = dict(scores=values, selected=pick, tied=draw)
     return Decision(history.records[-1]["idx"], actions, predictions, scores,
-                    winner, tied, without)
+                    winner, tied, without, reference)
 
 
 def readout_effect(history, recorded, evaluate):
@@ -149,7 +164,8 @@ def readout_effect(history, recorded, evaluate):
     """
     if len(history.records) < 2 or history.records[-1]["idx"] != recorded.step:
         raise ValueError("need the exact observed decision prefix")
-    if decide(history, "program", evaluate, candidates=recorded.candidates) != recorded:
+    opts = dict(candidates=recorded.candidates, compare=recorded.reference_score is not None)
+    if decide(history, "program", evaluate, **opts) != recorded:
         raise ValueError("cannot reproduce recorded scores")
     if len(recorded.candidates) == 1:
         return dict(step=recorded.step, selected=recorded.selected, frozen=None,
@@ -160,7 +176,7 @@ def readout_effect(history, recorded, evaluate):
         raise ValueError("incomparable readouts")
 
     frozen = History((*history.observations[:-1], old), history.records)
-    alt = decide(frozen, "program", evaluate, candidates=recorded.candidates)
+    alt = decide(frozen, "program", evaluate, **opts)
     comparable = not (alt.tied or recorded.tied) and all(
         number(v) for d in (recorded, alt) for p in d.forecasts for v in p.values())
     return dict(step=recorded.step, selected=recorded.selected,
@@ -175,9 +191,12 @@ def propose_menu(histories, evaluate):
                     for h in histories[1:]]
     raw = evaluate("propose", context(histories[0], "program"), alternatives)
     if raw is None or raw == []:
-        return [], None
+        return [], None, False
     if type(raw) is dict and set(raw) == {"look"}:
-        return [], raw["look"]
+        return [], raw["look"], False
+    compare = type(raw) is dict and set(raw) == {"compare"}
+    if compare:
+        raw = raw["compare"]
     intents = raw if isinstance(raw, list) else [raw]
     if not 1 <= len(intents) <= 4:
         raise ValueError("intent count")
@@ -185,10 +204,10 @@ def propose_menu(histories, evaluate):
     for intent in intents:
         if type(intent) is dict and intent.get("requires") == []:
             del intent["requires"]
-    return intents, None
+    return intents, None, compare
 
 
-def compare_scenes(histories, evaluate, *, candidates):
+def compare_scenes(histories, evaluate, *, candidates, compare=False):
     """Vary only the latest scene. Never let a branch replace the action menu."""
     if not 1 <= len(histories) <= 3:
         raise ValueError("expected one to three interpretations")
@@ -200,7 +219,7 @@ def compare_scenes(histories, evaluate, *, candidates):
         if (row["idx"] != anchor["idx"] or row["action"] != anchor["action"] or
                 row["state"]["arms"] != anchor["state"]["arms"]):
             raise ValueError("different robot state")
-        d = decide(h, "program", evaluate, candidates=candidates, diagnose=not decisions)
+        d = decide(h, "program", evaluate, candidates=candidates, diagnose=not decisions, compare=compare)
         candidates = d.candidates
         if decisions and d.forecasts[0].keys() != decisions[0].forecasts[0].keys():
             raise ValueError("incomparable scene predictions")
@@ -215,12 +234,14 @@ def compare_scenes(histories, evaluate, *, candidates):
         return decisions, "tie"
     if len({d.selected for d in decisions}) != 1:
         return decisions, "disagreement"
+    if any(not d.improves for d in decisions):
+        return decisions, "no_predicted_gain"
     return decisions, None
 
 
 def preview_offer(history, recent, evaluate, camera):
     """Evaluate a single interpretation without a ticket, a new image or a robot."""
-    intents, look = propose_menu([history], evaluate)
+    intents, look, compare = propose_menu([history], evaluate)
     if not intents:
         if look is not None:
             check_windows(look, camera)
@@ -229,7 +250,7 @@ def preview_offer(history, recent, evaluate, camera):
         actions = [resolve(i, history.records[-1]["state"]) for i in intents]
     except NeedObservation as exc:
         return intents, None, str(exc)
-    (vote,), reason = compare_scenes([history], evaluate, candidates=actions)
+    (vote,), reason = compare_scenes([history], evaluate, candidates=actions, compare=compare)
     if reason is None and repeated_move(recent, vote.action):
         reason = "repeated_move"
     return intents, vote, reason

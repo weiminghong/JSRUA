@@ -102,6 +102,24 @@ class Worker(unittest.TestCase):
         self.assertEqual(execute(source, capabilities(robot)).strip(), "bar\n1")
         self.assertEqual(len(robot.calls), 1)
 
+    def test_reference_comparison_stops_in_both_workers(self):
+        from jsrua.scene.live import LiveScene
+        from tests.unit.test_live import Robot, BUILD, GRAPH, WINDOWS, COMPARE
+        for mode, source in (("program", BUILD), ("graph", GRAPH)):
+            with self.subTest(mode=mode):
+                robot = Robot()
+                robot.scene = LiveScene(robot, lambda event: None, mode)
+                code = f"""def run(robo):
+    s = robo.scene
+    s.reconstruct({source!r}, {WINDOWS!r}, {COMPARE!r})
+    s.perform(s.propose()['ticket'])
+    offer = s.propose()
+    assert 'ticket' not in offer
+    print(offer['abstain'])
+"""
+                self.assertEqual(execute(code, capabilities(robot)).strip(), "no_predicted_gain")
+                self.assertEqual(len(robot.calls), 1)
+
     def test_current_episode(self):
         code = """def run(robo):
     print(robo.state().left.eef_pos)

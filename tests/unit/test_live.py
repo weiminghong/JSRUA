@@ -67,6 +67,18 @@ function predict(h,a) {
 function value(h,p) { return -Math.abs(p.delta) }
 """
 
+COMPARE = """
+function propose() {
+    const intent = {action:'move_to',arm:'left',node:'bar',substeps:3}
+    return {compare:[intent]}
+}
+function predict(h,a) { return {delta:-.02} }
+function value(h,p) {
+    if (arguments.length !== 2 || Object.keys(p).join() !== 'delta') throw Error()
+    return -p.delta
+}
+"""
+
 
 @lru_cache(1)
 def library():
@@ -243,6 +255,58 @@ class Loop(unittest.TestCase):
         self.build(policy=POLICY.replace("delta:", "proxy:"))
         with self.assertRaisesRegex(ValueError, "outside measured"):
             self.scene.propose()
+        self.assertFalse(self.robot.calls)
+
+    def test_forecast_beats_persistence_once_then_observation_stops_motion(self):
+        for mode, source in (("program", BUILD), ("graph", GRAPH)):
+            with self.subTest(mode=mode):
+                robot, log = Robot(), []
+                scene = LiveScene(robot, log.append, mode)
+                scene.reconstruct(source, WINDOWS, COMPARE)
+                first = scene.propose()
+                self.assertEqual(first["basis"], "improvement")
+                self.assertAlmostEqual(first["reference_score"], -.02)
+                self.assertEqual(first["scores"], (.02,))
+                scene.perform(first["ticket"])
+                self.assertAlmostEqual(scene.components()["last_transition"]["error"]["delta"], 0)
+                stopped = scene.propose()
+                self.assertEqual(stopped["abstain"], "no_predicted_gain")
+                self.assertNotIn("ticket", stopped)
+                self.assertEqual(len(robot.calls), 1)
+                call = dict(stateful=True, tool="move_to", ok=True, env_steps=3,
+                            kwargs=dict(arm="left", xyz=robot.calls[0], substeps=3))
+                self.assertEqual(len(audit_scene_actions(log, [call])), 1)
+                for change in (dict(reference_score=None), dict(reference_score=.03),
+                               dict(basis="relation"), dict(reference_score=float("nan"))):
+                    with self.assertRaises(ValueError):
+                        audit_scene_actions([dict(r, **change) if r["op"]=="js_decision"
+                                             and r["step"]==0 else r for r in log], [call])
+
+    def test_reference_compares_every_interpretation_and_rejects_worse_or_missing(self):
+        source = BUILD.replace("return {root,", """
+            return {root, alternatives:[{root:root.clone(),readout:{delta:-delta}}],""")
+        policy = COMPARE.replace("delta:-.02", "delta:-3*h.measurements.at(-1).delta")
+        self.build(source, policy)
+        offer = self.scene.propose()
+        self.assertGreater(offer["scores"][0], offer["reference_score"])
+        self.assertLess(offer["alternatives"][0]["scores"][0], offer["reference_score"])
+        self.assertEqual(offer["abstain"], "no_predicted_gain")
+        self.assertNotIn("ticket", offer)
+        self.build(policy=COMPARE.replace("delta:-.02", "delta:null"))
+        self.assertEqual(self.scene.propose()["abstain"], "missing")
+        self.build(policy=COMPARE.replace("delta:-.02", ""))
+        with self.assertRaisesRegex(ValueError, "forecast outside"):
+            self.scene.propose()
+        self.assertEqual(self.robot.calls, [])
+
+    def test_ranked_winner_can_lose_to_unchanged_measurements(self):
+        menu = POLICY.replace("return [-.01", "return {compare:[-.01").replace(
+            "substeps:3}))", "substeps:3}))}")
+        self.build(policy=menu.replace("h.measurements.at(-1).delta", ".05"))
+        decision = self.scene.propose()
+        self.assertFalse(decision["tied"])
+        self.assertEqual(decision["abstain"], "no_predicted_gain")
+        self.assertNotIn("ticket", decision)
         self.assertFalse(self.robot.calls)
 
     def test_repeated_move_requires_review_even_across_rebuild(self):

@@ -78,7 +78,7 @@ def scene_effect(events, ledger, attempt, policy):
     with javascript(policy, "policy") as evaluate:
         intents, vote, reason = preview_offer(history, recent, evaluate, last["check_camera"])
         if reason or intents != row["intents"] or any(
-                json.loads(json.dumps(row[k])) != json.loads(json.dumps(v))
+                json.loads(json.dumps(row.get(k) if k == "reference_score" else row[k])) != json.loads(json.dumps(v))
                 for k, v in asdict(vote).items()):
             raise ValueError("could not reproduce factual decision")
         menu, alternative, stop = preview_offer(held, recent, evaluate, last["check_camera"])

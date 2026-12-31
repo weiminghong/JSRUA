@@ -94,7 +94,7 @@ def matched_replay(history, proposed, receipts, evaluate):
     return results
 
 
-def _check_vote(vote, menu, step, *, bound=False):
+def _check_vote(vote, menu, step, *, bound=False, reference=None):
     from jsrua.planning.choice import number
     scores = vote["scores"]
     if (vote["step"] != step or vote["candidates"] != menu or
@@ -102,16 +102,22 @@ def _check_vote(vote, menu, step, *, bound=False):
             len(vote["forecasts"]) != len(menu) or not all(map(number, scores))):
         raise ValueError("inconsistent review inputs")
     pref = vote.get("preference")
-    if bound and (pref is not None or (len(menu)==1 and scores[0] != 0)):
+    ref = vote.get("reference_score")
+    if (reference is not None and not number(ref)) or (reference is None and ref is not None):
+        raise ValueError("inconsistent reference score")
+    if bound and (pref is not None or (len(menu)==1 and ref is None and scores[0] != 0)):
         raise ValueError("unexpected preference or relation score")
     if bound:
         forecasts = vote["forecasts"]
         for i, forecast in enumerate(forecasts):
-            if (not isinstance(forecast, dict) or (len(menu) > 1 and not forecast)
+            if (not isinstance(forecast, dict) or ((len(menu) > 1 or ref is not None) and not forecast)
                     or forecast.keys() != forecasts[0].keys()
                     or any(v is not None and not number(v) for v in forecast.values())
                     or any(forecast == forecasts[j] and scores[i] != scores[j] for j in range(i))):
                 raise ValueError("inconsistent forecast scores")
+            if ref is not None and (not forecast.keys() <= reference.keys() or
+                    (all(reference[k] == v for k,v in forecast.items()) and scores[i] != ref)):
+                raise ValueError("inconsistent persistence comparison")
     if pref is not None:
         if (len(pref) != len(menu) or not all(map(number,pref)) or len(set(scores)) != 1
                 or any(p != vote["forecasts"][0] for p in vote["forecasts"])):
@@ -147,6 +153,7 @@ def audit_scene_actions(events, ledger):
     A call without a complete transition is reported separately.
     """
     from .feedback import observed_transition, repeated_move
+    from jsrua.planning.choice import command_echo, exceeds_reference
     from jsrua.planning.relations import NeedObservation, resolve, forecast_issue
     motions = iter(row for row in ledger if row["stateful"])
     recent = []
@@ -226,10 +233,13 @@ def audit_scene_actions(events, ledger):
                     or (prior is None) != (row["checks"] is None)):
                 raise ValueError("out of order decision")
             last = row["attempt"]
+            reference = None
             if bound:
                 intents = row.get("intents")
+                if row.get("basis") == "improvement":
+                    reference = build["record"]["state"]["effects"]
                 if (not isinstance(intents,list) or
-                        row.get("basis") != ("relation" if len(intents)==1 else "forecast")):
+                        (reference is None and row.get("basis") != ("relation" if len(intents)==1 else "forecast"))):
                     raise ValueError("missing intent")
                 try:
                     resolved = [resolve(i,build["record"]["state"]) for i in intents]
@@ -238,11 +248,11 @@ def audit_scene_actions(events, ledger):
                 if list(row["candidates"]) != resolved:
                     raise ValueError("scene target mismatch")
             for vote in (row, *row["alternatives"]):
-                _check_vote(vote, row["candidates"], row["step"], bound=bound)
+                _check_vote(vote, row["candidates"], row["step"], bound=bound, reference=reference)
             if row["checks"] is not None:
                 from jsrua.perception.windows import separating_sites
                 for vote in prior["votes"]:
-                    _check_vote(vote, row["candidates"], row["step"], bound=bound)
+                    _check_vote(vote, row["candidates"], row["step"], bound=bound, reference=reference)
                 if (not prior or prior["attempt"] != last or prior["step"] != row["step"]
                         or prior["revision"] != revision or prior["sources"] != row["sources"]
                         or len(row["checks"]) != len(row["initial"])
@@ -266,11 +276,13 @@ def audit_scene_actions(events, ledger):
                 except NeedObservation as exc:
                     raise ValueError("unverified scene hypothesis") from exc
                 for vote in (decision, *decision["alternatives"]):
+                    ref = vote.get("reference_score")
+                    if ref is not None and not exceeds_reference(vote["scores"][i], ref):
+                        raise ValueError("dispatch without predicted improvement")
                     if (forecast_issue(build["record"]["state"], vote["forecasts"]) or
                             (len(decision["candidates"])>1 and not all(vote["forecasts"]))):
                         raise ValueError("unsupported visual prediction")
             if "effects" in build["record"]["state"]:
-                from jsrua.planning.choice import command_echo
                 if "interrupted" in build["record"]["state"] and repeated_move(recent, cmd):
                     raise ValueError("repeated move without review")
                 observed = build["record"]["state"]["effects"]

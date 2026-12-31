@@ -357,7 +357,7 @@ class LiveScene:
         self.attempt += 1
         self.stage = "propose must reference a current node, with local offset instead of xyz"
         with self._evaluate(self.policy, "policy") as evaluate:
-            intents, look = propose_menu(self.branches, evaluate)
+            intents, look, compare = propose_menu(self.branches, evaluate)
             if not intents:
                 return self._pause("review_required", look)
             try:
@@ -365,7 +365,7 @@ class LiveScene:
             except NeedObservation as missing:
                 return self._pause(str(missing))
             self.stage = "invalid forecast keys, scores or duplicate commands"
-            votes, reason = compare_scenes(self.branches, evaluate, candidates=actions)
+            votes, reason = compare_scenes(self.branches, evaluate, candidates=actions, compare=compare)
         initial = [d.selected for d in votes]
         pairs = []
         queried = self.check_camera is not None and (
@@ -379,7 +379,8 @@ class LiveScene:
             checked, pairs = self._check_view(initial)
             if checked is not None:
                 with self._evaluate(self.policy, "policy") as evaluate:
-                    updated, reason = compare_scenes(checked, evaluate, candidates=votes[0].candidates)
+                    updated, reason = compare_scenes(checked, evaluate, candidates=votes[0].candidates,
+                                                     compare=compare)
                 if updated[0].forecasts[0].keys() != votes[0].forecasts[0].keys():
                     raise ValueError("forecast fields changed during review")
                 votes = updated
@@ -397,14 +398,14 @@ class LiveScene:
             reason = "repeated_move"
         self.stage = reason
         reviewed_at = perf_counter()
-        compare = reason is None and not queried and self._prior_crops is not None
-        effect = self._observation_effect(decision) if compare else None
-        comparison_s = perf_counter() - reviewed_at if compare else 0.
+        probe = reason is None and not queried and self._prior_crops is not None
+        effect = self._observation_effect(decision) if probe else None
+        comparison_s = perf_counter() - reviewed_at if probe else 0.
         self.observation_effect = effect
         result = dict(**asdict(decision), revision=self.revision, abstain=reason,
                       observation_effect=effect,
                       initial=initial, checks=self.checks if queried else None, separating=pairs,
-                      intents=intents, basis="relation" if len(intents)==1 else "forecast",
+                      intents=intents, basis="improvement" if compare else "relation" if len(intents)==1 else "forecast",
                       alternatives=[asdict(d) for d in votes[1:]])
         finished = perf_counter()
         self.log(dict(op="js_decision", sources=self.identity, attempt=self.attempt,

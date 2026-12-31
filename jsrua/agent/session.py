@@ -26,8 +26,13 @@ _BUILD["snapshot"] = _BUILD["program"] + """
 Re-submit the build source with reconstruct after each primitive."""
 
 _GUIDE = """
-Use inline run(robo) for orchestration. Author two JavaScript strings for this
-episode. s=robo.scene. s.reconstruct(source, windows, policy, memory=None, check_camera=None) installs
+Use inline run(robo) for orchestration. Author a scene and its policy as two
+JavaScript strings. Decide what physical change would justify continuing an
+interaction. Write an observer for that change and a prediction for each
+action you would actually consider. Use the next observation to check your
+prediction before relying on it again. A routine positioning move may have
+no informative visual consequence and can use a plain geometric intent.
+s=robo.scene. s.reconstruct(source, windows, policy, memory=None, check_camera=None) installs
 them. No imports or files. THREE is available. Use current RGB, metric depth,
 camera_meta, state or show. No world maps. Use s.perform for motion. Coordinates
 are world metres, pixels [row,col], EEF quaternions wxyz, THREE quaternions xyzw.
@@ -83,7 +88,7 @@ h.records.at(-1).state has arms.left and arms.right (eef_pos, tcp_pos,
 eef_quat, gripper), effects, nodes, evidence and forecast_error.
 Each named node has parent, matrix (world column-major), bounds
 (local min/max or null), site. Author local frames and relations yourself.
-Return one intent for a geometric goal. It must name a CURRENT node:
+Each intent must name a CURRENT node:
 {action:"move_to",arm,node,offset,substeps}, optional quat, limit_m (EEF
 translation cap) and tip ("tcp" default or "eef"). offset is local xyz relative
 to the node, default zero. Never pass world xyz or duplicate world targets.
@@ -97,14 +102,19 @@ measurements block motion. Optional within_m bounds TCP distance to node,
 tolerance_m requires an observed site depth residual within that tolerance.
 For a new crop return {look:windows}. On reobserved, propose again at the same
 step. One reframe per step. Return [] for review without motion.
-For a real comparison return 2-4 intents and define predict and value. No tie
-breaker. A single intent needs neither, and may optionally include prediction.
+To act only for expected progress, return {compare:[intent,...]} for 1-4
+distinct choices. Define predict and value. The best outcome must strictly
+beat the current measurements scored by the same value or you receive
+no_predicted_gain without motion. Inspect the evidence and revise or pause.
+If unchanged measurements can also be useful, return a plain intent or an
+array of 2-4 choices ranked against each other. A plain single intent needs
+no score and can still make a testable prediction. Never invent alternatives.
 h.effects is the aligned history of observe outputs. predict(h,a) sees the
 resolved native command (move_to has world EEF xyz) and returns
 predicted NEXT visual measurements for the same nonempty subset of observe
 keys for every candidate. These are checked after execution by observe.
-Do not copy commands into predictions. value(h,p) scores only the predicted
-effects given the current history. Higher finite utility wins.
+Do not copy commands into predictions. value(h,p) scores only the supplied
+measurements given the current history. Higher finite utility wins. No tie breaker.
 build sees frame.last_transition before updating the scene. The policy sees
 the same h.records.at(-1).state.last_transition (null initially, otherwise
 {step,action,before,predicted,observed,error,change,movement,alternatives}).

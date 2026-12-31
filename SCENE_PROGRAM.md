@@ -115,8 +115,24 @@ For 2–4 distinct intents forecast a common nonempty subset of `h.effects`
 for every resolved command. Higher finite utility wins. Identical forecasts
 share a score. Missing or clipped required evidence, out-of-view pixel
 predictions, tied winners, exact varying command copies and inconsistent
-selected targets across scene interpretations withhold a ticket. A single
-intent needs no prediction and never counts as a forecast comparison.
+selected targets across scene interpretations withhold a ticket. A plain
+single intent needs no prediction and never counts as a ranked comparison.
+
+For an action that depends on a predicted improvement, `propose` can return
+`{compare:[intent]}` or up to four intents inside the array. Supply both
+`predict` and `value`. The worker scores the current observed values for the
+same keys as the forecasts. Each scene interpretation must agree on a unique
+winner that beats its own `reference_score` by more than eight units in
+the last place at the larger score magnitude. Otherwise there is no ticket.
+`no_predicted_gain` means that at least one interpretation failed the strict
+comparison. A review repeats the comparison with its new evidence.
+This reference only represents unchanged measurements. It is neither an
+executed action nor a simulation of what the world would do while waiting.
+It is inappropriate if preserving the measurements is the goal.
+Record comparisons against persistence separately from action rankings.
+After a complete move, compare the magnitude of `last_transition.error` to
+that of `change` for each valid key in its own units. A smaller error beats
+persistence on this observation. Missing values have no such interpretation.
 A transformed command or constant observer
 can still be uninformative. Compare predictions with persistence and inspect
 the actual images before claiming object tracking or contact.
