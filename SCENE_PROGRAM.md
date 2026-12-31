@@ -183,10 +183,16 @@ single observation does not establish an object's identity or contact mode.
 Movement reports actual EEF displacement and the remaining target offset in
 metres. Two consecutive completed identical moves in one run require review
 before a third identical request. The host never substitutes its own action.
-An interrupted move may return a separate stopped observation. It consumes
-the ticket and requires a new program. The next build exposes the attempt as
-`state.interrupted`, separate from the history of completed motions. No
-intermediate servo feedback is implied.
+An interrupted move consumes its ticket. The next build exposes the attempt as
+`state.interrupted`, separate from the history of completed motions. If a
+planned translation executed every waypoint but missed the 10 mm reach
+tolerance, the host checks the reported endpoint against the measured arm
+and rebuilds from the same stopped image with empty memory. On status
+`remeasured`, inspect the miss and the new components before deciding
+whether to request a fresh proposal. There is no automatic motion or score
+for the interrupted forecast. A second consecutive miss in the program,
+incomplete path, absent measurement or terminal state requires stopping.
+The ledger records `after_miss` on the new build and checks the native receipt.
 
 By default, a strict disagreement triggers an optional reserved camera query
 at the same time index. Each pair with different preferred commands needs

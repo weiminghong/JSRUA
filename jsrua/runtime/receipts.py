@@ -7,6 +7,18 @@ from collections.abc import Mapping
 import math
 
 
+def measured_miss(target, endpoint, reported, distance):
+    """Match PyRUA's 10 mm reach test and verify the measured endpoint."""
+    def xyz(v):
+        return (isinstance(v, (tuple, list)) and len(v) == 3 and
+                all(type(x) in (int, float) and math.isfinite(x) for x in v))
+    return (xyz(target) and xyz(endpoint) and xyz(reported)
+            and type(distance) in (int, float) and math.isfinite(distance)
+            and distance > .01 and math.dist(target, endpoint) > .01
+            and math.dist(reported, endpoint) <= 1e-6
+            and abs(math.dist(target, reported) - distance) <= 1e-6)
+
+
 def planned_count(command, waypoints):
     """RPent downsamples long paths but never pads short ones. Jaw steps are exact."""
     if command["action"] in ("move_to", "rotate_wrist"):
@@ -147,6 +159,31 @@ def _legacy_transition(step, action, predicted, build, state):
     return transition
 
 
+def _verify_restart(build, row, receipt, call, interrupted):
+    """A second decision in this program needs a new, unlinked observation."""
+    from .feedback import motion_feedback
+    cmd = interrupted["action"]
+    state = row["record"]["state"]
+    native = call.get("summary", {})
+    step = build["step"] + 1
+    if (build["mode"] not in ("graph", "program") or row["mode"] != build["mode"]
+            or row["sources"] != build["sources"] or row["windows"] != build["next_windows"]
+            or row["check_camera"] != build["check_camera"]
+            or step != row["step"] or step != row["record"]["idx"] or step != receipt["step"]
+            or row["record"]["action"] is not None or state["last_transition"] is not None
+            or state["clipped"] or not state["effects"] or state["effects"] != interrupted["observed"]
+            or any(v is None for v in state["effects"].values())
+            or cmd["action"] != "move_to" or receipt["stop"] != "completed"
+            or not 0 < receipt["executed"] == receipt["waypoints"]
+            or native.get("plan_status") != "Success" or native.get("success") is not True
+            or native.get("stop_reason") != "completed" or native.get("executed_steps") != receipt["executed"]
+            or not measured_miss(cmd["xyz"], state["arms"][cmd["arm"]]["eef_pos"],
+                                 native.get("final_eef_xyz"), native.get("final_dist_m"))
+            or interrupted["movement"] != motion_feedback(
+                cmd, build["record"]["state"]["arms"], state["arms"])):
+        raise ValueError("unverified restart after missed endpoint")
+
+
 def audit_scene_actions(events, ledger):
     """Join host reviews to the full native ledger, never to truncated MCP feedback.
 
@@ -162,11 +199,16 @@ def audit_scene_actions(events, ledger):
     prior = decision = active = None
     revision = last = 0
     build = expected = stop = interrupted = bound = None
+    held = None
+    restarted = False
     for row in events:
         op = row["op"]
+        if held and op not in ("js_stop_observation", "js_build", "js_program"):
+            raise ValueError("motion before stop review")
         if op == "js_program":
             recent.clear()
             decision = None
+            held, restarted = None, False
         elif op == "js_build":
             if active or prior or row["revision"] != revision + 1:
                 raise ValueError("incomplete transition or revision gap")
@@ -180,6 +222,15 @@ def audit_scene_actions(events, ledger):
                     or (build and version != build.get("feedback_version", 1))):
                 raise ValueError("unexpected feedback protocol")
             state = row["record"]["state"]
+            if build and ("after_miss" in build) != ("after_miss" in row):
+                raise ValueError("changed restart protocol")
+            if row.get("after_miss", False) is not (held is not None):
+                raise ValueError("missing or unexpected restart")
+            if held is not None:
+                if restarted or version != 3:
+                    raise ValueError("consecutive or unsupported restart")
+                _verify_restart(build, row, held, call, interrupted)
+                held, restarted = None, True
             same_source = build and build["sources"][0] == row["sources"][0]
             if expected is not None and same_source:
                 step, action, predictions = expected
@@ -333,11 +384,14 @@ def audit_scene_actions(events, ledger):
             if "effects" in build["record"]["state"]:
                 interrupted = None
                 if row["complete"]:
+                    restarted = False
                     recent = [*recent[-1:],(cmd, nominal)]
                     expected = (row["step"], cmd, [v["forecasts"][offer["selected"]]
                                                   for v in (offer, *offer["alternatives"])])
                 elif "interrupted" in build["record"]["state"] or row["executed"] > 0:
                     stop = (last, row["step"], row["stop"])
+                    if "after_miss" in build:
+                        held = row
             count = row["executed"]
             requested = planned_count(cmd, row["waypoints"])
             if (type(count) != int or not 0 <= count <= requested or

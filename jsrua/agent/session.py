@@ -143,7 +143,11 @@ your decision should depend on these measurements. Keep a valid static target.
 Revise or pause if the basis for acting is lost. Unresolved ties, command_echo, missing evidence and
 unresolved disagreement produce no ticket. Inspect d["abstain"] and s.components().
 One ticket permits one primitive. Inspect the receipt and scene status before
-continuing. Re-propose after each motion. End the program on incomplete motion.
+continuing. Re-propose after each motion. On scene status "remeasured", a
+planned translation finished outside reach tolerance. It remains a miss.
+The scene was rebuilt from the measured stop with fresh memory. Inspect
+s.components() and state.interrupted before deciding again. End the program
+on any other incomplete motion.
 After two consecutive identical completed move_to commands a third identical
 request in one run returns repeated_move without a ticket. Inspect feedback.
 End the episode with one finish tool call. Supply both status (success,

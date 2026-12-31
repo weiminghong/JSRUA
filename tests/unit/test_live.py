@@ -1,5 +1,6 @@
 """Only fixed, trusted fixtures run in-process. Production has no such switch."""
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 import sys
@@ -573,6 +574,7 @@ class Loop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 request()
         self.assertEqual(len(self.robot.calls),1)
+        self.log.append(dict(op="js_program"))
         self.scene.begin()
         restarted = self.build()
         self.assertEqual(restarted["interrupted"]["observed"], actual["stopped"])
@@ -585,6 +587,94 @@ class Loop(unittest.TestCase):
         self.assertIsNone(restarted["last_transition"])
         self.assertIsNone(self.scene.history.records[-1]["action"])
         self.assertEqual(len(self.scene.history.records), 1)
+
+    def missed_path(self, robot, **overrides):
+        original, move = robot.state, robot.move_to
+        ledger = []
+
+        def measured():
+            state = original()
+            arm = state.arm("left")
+            if state.step:
+                arm.eef_pos = [.04, 0, .8]
+            return state
+
+        def miss(**args):
+            receipt = move(**args)
+            pos = measured().arm("left").eef_pos
+            distance = float(np.linalg.norm(np.subtract(args["xyz"], pos)))
+            receipt.reached = False
+            receipt.final_eef_pos, receipt.final_dist_m = pos, distance
+            for key, value in overrides.items():
+                setattr(receipt, key, value)
+            ledger.append(dict(stateful=True, tool="move_to", kwargs=args, ok=True,
+                               env_steps=receipt.actions_used, summary=dict(
+                                   final_eef_xyz=pos, final_dist_m=distance, success=True,
+                                   plan_status="Success", executed_steps=receipt.actions_used,
+                                   stop_reason="completed")))
+            return receipt
+        robot.state, robot.move_to = measured, miss
+        return ledger
+
+    def test_miss_rebuilds_both_modes_once_without_acting_or_scoring(self):
+        for mode, source in (("program", BUILD), ("graph", GRAPH)):
+            robot, log = Robot(), []
+            ledger = self.missed_path(robot)
+            robot.path_length = 2
+            scene = LiveScene(robot, log.append, mode)
+            scene.reconstruct(source, WINDOWS, POLICY)
+            first = scene.propose()
+            result = scene.perform(first["ticket"])
+            self.assertEqual(result["scene"]["status"], "remeasured")
+            self.assertFalse(result["receipt"].reached)
+            self.assertEqual(len(robot.calls), 1)
+            current = scene.components()
+            self.assertEqual(current["readout"], {"delta": -.01})
+            self.assertEqual(current["interrupted"]["observed"], current["effects"])
+            self.assertEqual(current["endpoints"], {})
+            self.assertIsNone(current["last_transition"])
+            self.assertEqual(len(scene.history.records), 1)
+            self.assertIsNone(scene.history.records[-1]["action"])
+            with self.assertRaises(ValueError):
+                scene.perform(first["ticket"])
+            second = scene.propose()
+            self.assertIsNone(second["observation_effect"])
+            self.assertEqual(second["nominal"]["xyz"], [-.01,0,.8])
+            again = scene.perform(second["ticket"])
+            self.assertEqual(again["scene"]["status"], "inspect_receipt")
+            with self.assertRaises(ValueError):
+                scene.propose()
+            self.assertEqual([x["complete"] for x in audit_scene_actions(log, ledger)], [False,False])
+            for field, value in (("success",False), ("plan_status","Failed"), ("executed_steps",1),
+                                 ("final_eef_xyz",None), ("final_dist_m",.01)):
+                bad = deepcopy(ledger)
+                bad[0]["summary"][field] = value
+                with self.assertRaisesRegex(ValueError, "restart"):
+                    audit_scene_actions(log, bad)
+            bad = deepcopy(log)
+            next(r for r in bad if r.get("after_miss"))["after_miss"] = False
+            with self.assertRaisesRegex(ValueError, "restart"):
+                audit_scene_actions(bad, ledger)
+
+    def test_miss_needs_full_plan_consistent_endpoint_and_valid_camera(self):
+        for overrides in (dict(final_dist_m=.01), dict(final_eef_pos=None),
+                          dict(final_eef_pos=[.05,0,.8]), dict(planned=False),
+                          dict(terminated=True), dict(stop_reason="aborted"), {}):
+            robot = Robot()
+            self.missed_path(robot, **overrides)
+            scene = LiveScene(robot, lambda row: None)
+            scene.reconstruct(BUILD, WINDOWS, POLICY)
+            if not overrides:
+                robot.partial = True
+            result = scene.perform(scene.propose()["ticket"])
+            self.assertEqual(result["scene"]["status"], "inspect_receipt")
+            with self.assertRaises(ValueError):
+                scene.propose()
+        self.missed_path(self.robot)
+        self.build()
+        self.robot.invalid = True
+        self.assertEqual(self.scene.perform(self.scene.propose()["ticket"])["scene"]["status"],
+                         "inspect_receipt")
 
     def test_native_short_plan_is_complete_only_when_all_waypoints_execute(self):
         self.robot.path_length = 2

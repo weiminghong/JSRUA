@@ -23,6 +23,7 @@ from tests.unit.test_live import BUILD, GRAPH, POLICY, WINDOWS, Robot, fixture_e
 class Backend:
     def __init__(self):
         self.sensor = Robot()
+        self.miss_first = False
         self.poses = {side: [0,0,.8,1,0,0,0] for side in ("left", "right")}
 
     def env_steps(self):
@@ -50,9 +51,12 @@ class Backend:
         payload = {}
         if name == "move_to":
             move = robot.move_to(**args)
-            self.poses[move.arm] = [*move.target_xyz, *self.poses[move.arm][3:]]
-            payload["log"] = dict(result=dict(plan_status="Success", final_dist_m=0.,
-                                             final_eef_xyz=move.target_xyz, stop_reason="completed",
+            endpoint = list(move.target_xyz)
+            distance = .02 if self.miss_first and robot.step == 1 else 0.
+            endpoint[0] += distance
+            self.poses[move.arm] = [*endpoint, *self.poses[move.arm][3:]]
+            payload["log"] = dict(result=dict(plan_status="Success", success=True, final_dist_m=distance,
+                                             final_eef_xyz=endpoint, stop_reason="completed",
                                              executed_steps=move.actions_used, waypoints=move.waypoints))
         elif name != "view_env_state":
             raise AssertionError("unexpected primitive")
@@ -77,7 +81,7 @@ def cell(build, mode="program"):
         d=s.propose()
         r=s.perform(d["ticket"])
 {refresh}
-        assert s.components()["status"]=="ready"
+        assert s.components()["status"]==("ready" if r["receipt"]["reached"] else "remeasured")
     print("two moves")
 """
 
@@ -94,10 +98,11 @@ def fixed_transport(source, callbacks, timeout, *, on_compiled):
     dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
     for _ in range(2):
         offer = dispatch(callbacks, ["scene.propose", [], {}])
-        dispatch(callbacks, ["scene.perform", [offer["ticket"]], {}])
+        result = dispatch(callbacks, ["scene.perform", [offer["ticket"]], {}])
         if snapshot:
             dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, POLICY], {}])
-        assert dispatch(callbacks, ["scene.components", [], {}])["status"] == "ready"
+        expected = "ready" if result["receipt"]["reached"] else "remeasured"
+        assert dispatch(callbacks, ["scene.components", [], {}])["status"] == expected
     return "two moves\n"
 
 
@@ -116,10 +121,15 @@ class Integrated(unittest.TestCase):
                 self.assertIn("EXACTLY ONCE" if count == 1 else "at most 3 times", prompt)
                 self.assertTrue(prompt.endswith("Current task"))
 
-    def run_case(self, mode, blocked=False, path_length=None):
+    def test_native_miss_new_observation_and_new_command(self):
+        for mode in ("program", "graph"):
+            self.run_case(mode, miss_first=True)
+
+    def run_case(self, mode, blocked=False, path_length=None, miss_first=False):
         from pyrualean.arms import ArmToolkit
         from pyrualean.robotwin import RobotwinRobot
         backend = Backend()
+        backend.miss_first = miss_first
         backend.sensor.path_length = path_length
         robot = RobotwinRobot(backend, primitives="no-vla")
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -164,7 +174,7 @@ class Integrated(unittest.TestCase):
             self.assertEqual(result["env_steps"], 2 * (path_length or 3))
             self.assertEqual(result["scene_update"]["step"], 2)
             effect = result["scene_update"]["observation_effect"]
-            if mode == "snapshot":
+            if mode == "snapshot" or miss_first:
                 self.assertIsNone(effect)
             else:
                 self.assertEqual(effect["step"], 1)
@@ -178,7 +188,8 @@ class Integrated(unittest.TestCase):
             ledger = [r.to_dict() for r in robot._ledger.records]
             audit = audit_scene_actions(rows, ledger)
             self.assertEqual([r["step"] for r in audit], [0,1])
-            self.assertTrue(all(r["complete"] for r in audit))
+            self.assertEqual([r["complete"] for r in audit], [not miss_first, True])
+            self.assertEqual([r["step"] for r in rows if r.get("after_miss")], [1] if miss_first else [])
             self.assertEqual([r["planned"] for r in audit], [path_length or 3]*2)
             with self.assertRaises(ValueError):
                 audit_scene_actions([dict(e,waypoints=0) if e["op"]=="js_receipt" else e

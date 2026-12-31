@@ -14,7 +14,7 @@ from jsrua.planning.choice import ReviewRule, compare_scenes, number, preview_of
 from jsrua.planning.relations import NeedObservation, resolve
 from jsrua.runtime.feedback import History, endpoint_history, motion_feedback, observed_transition, repeated_move
 from jsrua.runtime.javascript import StageRejected, javascript
-from jsrua.runtime.receipts import planned_count
+from jsrua.runtime.receipts import measured_miss, planned_count
 
 
 def source_id(text):
@@ -128,6 +128,7 @@ class LiveScene:
         self.last_error = None
         self.incoming = self.forecast = self.origin = None
         self.paused = False
+        self.restarted = False
         self.branches = ()
         self.checks = None
         self.previous_review = None
@@ -140,6 +141,7 @@ class LiveScene:
 
     def begin(self):
         self.recent.clear()
+        self.restarted = False
         self.observation_effect = None
         self.paused = False
         self.pending = None
@@ -191,11 +193,11 @@ class LiveScene:
             self.stage = str(exc)
             raise
 
-    def _refresh(self, state):
+    def _refresh(self, state, *, stopped_frame=None):
         started = perf_counter()
         self.ready, self.pending, self.status = False, None, "needs_build"
         self.stage = "crop coordinates or camera"
-        frame = capture(self.robot, state, self.windows)
+        frame = stopped_frame if stopped_frame is not None else capture(self.robot, state, self.windows)
         # A same-frame edit replaces an observation, never advances the estimator twice.
         origin = (state.step, self.memory, self.nodes, self.incoming, self.forecast)
         if self.origin and self.origin[0] == state.step:
@@ -214,6 +216,11 @@ class LiveScene:
         if self.mode == "snapshot":
             self.source = None
         record, values = history.records[-1], history.observations[-1]
+        if stopped_frame is not None:
+            measured = record["state"]
+            if (measured["clipped"] or measured["effects"] != self.interrupted["observed"]
+                    or any(v is None for v in measured["effects"].values())):
+                raise ValueError("unconfirmed stop observation")
         transition = record["state"]["last_transition"]
         error = record["state"]["forecast_error"]
         branches = [current_branch(history, candidate, frame["crops"])
@@ -225,6 +232,7 @@ class LiveScene:
                 self._prior_crops = crops
         self._capture = (state.step, self.identity, self.windows, frame["crops"]) if not branches else None
         self.log(dict(op="js_build", step=state.step, mode=self.mode, sources=self.identity, feedback_version=3,
+                      after_miss=stopped_frame is not None,
                       elapsed_s=perf_counter()-started,
                       revision=self.revision+1, windows=self.windows, check_camera=self.check_camera, readout=values,
                       record=record, error=error, next_windows=windows,
@@ -449,9 +457,16 @@ class LiveScene:
                     and receipt.stop_reason == "completed"
                     and after.take_action_cnt - state.take_action_cnt == planned
                     and not (after.terminated or after.truncated or receipt.terminated or receipt.truncated))
+        restart = False
         if action["action"] in ("move_to","rotate_wrist"):
             target = action.get("xyz", list(state.arm(action["arm"]).eef_pos))
-            complete = complete and receipt.planned and receipt.reached and list(receipt.target_xyz) == target
+            full_path = complete and receipt.planned is True and list(receipt.target_xyz) == target
+            complete = full_path and receipt.reached is True
+            restart = (full_path and action["action"] == "move_to" and receipt.reached is False
+                       and not self.restarted and self.source is not None and after.actions_left > 0
+                       and measured_miss(target, list(after.arm(action["arm"]).eef_pos),
+                                         getattr(receipt, "final_eef_pos", None),
+                                         getattr(receipt, "final_dist_m", None)))
         else:
             complete = complete and receipt.target == action["val"]
         self.log(dict(op="js_receipt", attempt=self.attempt, step=after.step, complete=complete,
@@ -460,6 +475,7 @@ class LiveScene:
         stopped = None
         self.interrupted = None
         if complete:
+            self.restarted = False
             self.recent = [*self.recent[-1:], (action, nominal)]
             self.previous_review = (dict(step=decision.step, views=self.checks)
                                     if self.checks is not None else None)
@@ -477,9 +493,9 @@ class LiveScene:
                 # Observe the actual stop, without turning a partial move into a
                 # successful transition or issuing another command on this ticket.
                 try:
-                    crops = capture(self.robot, after, self.windows)["crops"]
+                    frame = capture(self.robot, after, self.windows)
                     with javascript(self.source, "graph" if self.mode == "graph" else "scene") as run:
-                        stopped, _, clipped = observe(run, crops)
+                        stopped, _, clipped = observe(run, frame["crops"])
                         for key in clipped:
                             stopped[key] = None
                 except Exception:
@@ -499,4 +515,15 @@ class LiveScene:
             self.origin = self.forecast = self.incoming = None
             self._capture = self._prior_crops = None
             self.previous_review = None
+            self.observation_effect = None
+            if restart and stopped and all(v is not None for v in stopped.values()):
+                # Cold start at the measured pose. Never advance a failed edge,
+                # reuse a prediction, or actuate until a fresh offer is accepted.
+                try:
+                    self._refresh(after, stopped_frame=frame)
+                except (ValueError, TypeError, ArithmeticError, IndexError, KeyError):
+                    self.ready, self.status = False, "inspect_receipt"
+                    self.stage = "reconstruction failed after missed endpoint"
+                else:
+                    self.restarted, self.paused, self.status = True, False, "remeasured"
         return dict(scene=self.summary(), receipt=receipt, stopped=stopped)
