@@ -53,7 +53,10 @@ accept) calls accept(rgb,depth,localRow,localCol) and returns global row,col,
 count,clipped. projectSite(crop,xyz) returns local row,col,depth,inside or null.
 build receives the result as frame.effects. Name relevant components uniquely
 with stable identifiers. %s
-readout maps short names to numbers or null (unknown). Keep memory small.
+readout maps short names to numbers or null (unknown). Initialize memory in
+build. It is null on a fresh start unless you pass a seed to reconstruct.
+An explicit {} is already initialized. Return a small memory object for the
+next frame. Same-frame edits reuse the original input, not the new output.
 Optional windows apply to the next frame. frame has step, arms, action and crops.
 frame.previousReview is null or {step,views} from the previous completed motion's
 pre-action check. It is historical evidence, not a measurement at the new step.

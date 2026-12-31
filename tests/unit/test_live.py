@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import quickjs
 
 from jsrua.backends.pyrua.program import capabilities
 from jsrua.planning.choice import ReviewRule, readout_effect
@@ -39,7 +40,7 @@ function build(frame, memory) {
     site.name = 'end'
     site.userData.site = true
     root.add(site)
-    const delta = pos ? pos.x - (memory.x ?? 0) : null
+    const delta = pos ? pos.x - (memory?.x ?? 0) : null
     return {root, memory:{x:pos?.x ?? null}, readout:{delta}}
 }
 """
@@ -52,7 +53,7 @@ function build(frame, memory, nodes) {
     nodes.bar = {parent:null, site:false, matrix, bounds:null}
     const b = Math.fround(.01)
     nodes.end = {parent:'bar', site:true, matrix, bounds:[[-b,-b,-b],[b,b,b]]}
-    return {nodes, memory:{x:pos.x}, readout:{delta:pos.x-(memory.x ?? 0)}}
+    return {nodes, memory:{x:pos.x}, readout:{delta:pos.x-(memory?.x ?? 0)}}
 }
 """
 POLICY = """
@@ -297,6 +298,39 @@ class Loop(unittest.TestCase):
         after = self.build()
         self.assertEqual(before["readout"], after["readout"])
         self.assertEqual(len(self.scene.history.records), 1)
+
+    def test_uninitialized_is_distinct_from_an_empty_object_in_both_modes(self):
+        for mode, geometry in (("program", "root"), ("graph", "nodes:{bar:[0,0,1]}")):
+            with self.subTest(mode=mode):
+                robot = Robot()
+                scene = LiveScene(robot, self.log.append, mode)
+                source = OBSERVER + """
+                function build(frame, memory) {
+                    const root = new THREE.Group()
+                    root.name = 'bar'
+                    root.position.z = 1
+                    return {%s, memory:{}, readout:{delta:memory === null ? 1 : -1}}
+                }""" % geometry
+
+                def read(**kwargs):
+                    return scene.reconstruct(source, WINDOWS, POLICY, **kwargs)["readout"]["delta"]
+                self.assertEqual(read(), 1)
+                self.assertEqual(read(), 1)
+                scene.perform(scene.propose()["ticket"])
+                self.assertEqual(read(), -1)
+                source += " "
+                self.assertEqual(read(memory={}), -1)
+                source += " "
+                self.assertEqual(read(), 1)
+
+    def test_model_initialization_never_overrides_a_seed_or_retries_bad_output(self):
+        source = BUILD.replace("const crop =", "memory ||= {x:.5}; const crop =").replace(
+            "(memory?.x ?? 0)", "memory.x")
+        self.assertAlmostEqual(self.build(source)["readout"]["delta"], -.49)
+        with self.assertRaisesRegex(quickjs.JSException, "nonfinite"):
+            self.scene.reconstruct(source, WINDOWS, POLICY, memory={})
+        self.assertFalse(self.scene.ready)
+        self.assertEqual(self.robot.calls, [])
 
     def test_snapshot_needs_resubmission_to_recover(self):
         self.scene = LiveScene(self.robot, self.log.append, "snapshot")

@@ -122,7 +122,7 @@ class LiveScene:
         self.revision = 0
         self.attempt = 0
         self.pending = self.history = None
-        self.memory, self.nodes = {}, {}
+        self.memory, self.nodes = None, {}
         self.ready = False
         self.status = "uninitialized"
         self.last_error = None
@@ -163,8 +163,9 @@ class LiveScene:
         if self.paused:
             raise ValueError("inspect primitive feedback first")
         if not self.identity or identity[0] != self.identity[0] or memory is not None:
-            seed = {} if memory is None else deepcopy(memory)
-            if type(seed) != dict or len(json.dumps(seed, allow_nan=False)) > 8192:
+            # JS treats {} as truthy. Only the author can initialize an absent state.
+            seed = deepcopy(memory)
+            if seed is not None and (type(seed) != dict or len(json.dumps(seed, allow_nan=False)) > 8192):
                 raise ValueError("invalid seed")
             if not self.identity or identity[0] != self.identity[0]:
                 self.history, self.nodes, self.incoming = None, {}, None
@@ -490,7 +491,7 @@ class LiveScene:
                                     before=previous["effects"], observed=stopped)
             self.log(dict(op="js_stop_observation", attempt=self.attempt, **self.interrupted))
             self.stage = "inspect incomplete motion and reconstruct in a new program"
-            self.history, self.memory, self.nodes = None, {}, {}
+            self.history, self.memory, self.nodes = None, None, {}
             self.origin = self.forecast = self.incoming = None
             self._capture = self._prior_crops = None
             self.previous_review = None

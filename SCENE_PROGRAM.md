@@ -57,7 +57,13 @@ grasp. The commands target a simulator.
   or a 16-number local transform. This form persists in previousNodes.
   The policy always receives the composed world matrix.
 - Readouts are 1–24 named scalar estimates or null. Memory is a JSON object
-  bounded to 8192 serialized characters. Optional windows apply to the next
+  bounded to 8192 serialized characters. On a fresh start without a seed,
+  including a source change or reset after interrupted motion, the first
+  `build` receives `null` for memory. Initialize it in JS, e.g.
+  `memory ??= {}`, before reading fields. To use the former empty-object
+  convention, explicitly seed a new source with `memory={}`. An empty object
+  returned by a build or an omitted output memory becomes `{}` on the next
+  frame. The host never retries with invented state. Optional windows apply to the next
   observation. Rebuilding the same step starts from the pre-frame memory.
   Changing the scene source starts a new history. A new seed replaces memory
   without dropping the measured history for unchanged source.
