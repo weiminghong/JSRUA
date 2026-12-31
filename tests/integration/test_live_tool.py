@@ -187,7 +187,12 @@ class Integrated(unittest.TestCase):
             self.assertEqual(prompt.count("s.reconstruct("), int(mode != "base"))
             self.assertEqual("robo.move_to(" in prompt, mode == "base")
             self.assertNotIn("world_map(", prompt)
+            self.assertEqual("read-only run_program" in prompt, mode != "base")
             if mode != "base":
+                line, = [s for s in prompt.splitlines() if s.startswith("Initial head calibration")]
+                meta = backend.sensor.camera_meta("head", step=0)
+                self.assertEqual(json.loads(line.split(": ",1)[1]),
+                                 dict(K=meta["intrinsic_K"], E=meta["extrinsic_cv"]))
                 self.assertIn("head", prompt)
                 self.assertIn("s.reconstruct", prompt)
                 self.assertEqual("Edit previousNodes" in prompt, mode == "graph")

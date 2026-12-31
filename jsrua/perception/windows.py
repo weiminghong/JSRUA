@@ -33,16 +33,21 @@ def vector(a, shape):
     return array.astype(float)
 
 
-def calibrated_depth(robot, camera, step):
+def calibration(robot, camera, step):
     meta = robot.camera_meta(camera, step=step)
     k = vector(meta["intrinsic_K"], (3, 3))
     e = vector(meta["extrinsic_cv"][:3], (3, 4))
     if min(k[0, 0], k[1, 1]) <= 0 or not np.allclose(k[2], [0, 0, 1]):
         raise ValueError("invalid intrinsics")
+    return dict(K=k.tolist(), E=e.tolist())
+
+
+def calibrated_depth(robot, camera, step):
+    matrices = calibration(robot, camera, step)
     depth = np.asarray(robot.depth(camera, step=step))
     if depth.ndim != 2 or depth.dtype.kind not in "fiu":
         raise ValueError("invalid depth")
-    return dict(camera=camera, K=k.tolist(), E=e.tolist(), depth=depth, rc=[0,0])
+    return dict(camera=camera, **matrices, depth=depth, rc=[0,0])
 
 
 def capture(robot, state, windows):

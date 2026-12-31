@@ -6,7 +6,7 @@ import numpy as np
 
 from jsrua.backends.pyrua.contract import inline_prompt, operating_notes
 from jsrua.backends.pyrua.program import ROBOT, SENSORS, isolated
-from jsrua.perception.windows import CAMERAS
+from jsrua.perception.windows import CAMERAS, calibration
 from jsrua.planning.choice import ReviewRule
 from jsrua.scene.live import LiveScene
 
@@ -237,7 +237,13 @@ def toolkit(original, log, *, mode="program", review=ReviewRule()):
                     if not np.array_equal(np.asarray(image.convert("RGB")), rgb):
                         raise ValueError("card mismatch")
                 shapes[camera] = list(rgb.shape[:2])
-            return guide(mode) + "\nCamera shapes [rows,cols]: " + repr(shapes) + "\n"
+            head = json.dumps(calibration(robot, "head", 0), allow_nan=False)
+            return (guide(mode) + "\nCamera shapes [rows,cols]: " + repr(shapes) +
+                    "\nInitial head calibration (K=intrinsic_K, E=extrinsic_cv): " + head +
+                    "\nA read-only run_program costs one full program call. Sensor queries, "
+                    "scene construction and conditional control can share a call. "
+                    "The optional guide describes additional tools outside this interface. "
+                    "Only use the listed API. Stop when evidence is insufficient.\n")
 
         def _run_program(self, args):
             from pyrualean.arms import MAX_TEXT_CHARS
