@@ -2,7 +2,117 @@
 source on the host. Run returned probes through the same isolated worker.
 """
 import ast
+from dataclasses import asdict
+import json
 import numpy as np
+
+from jsrua.perception.windows import check_windows
+from jsrua.planning.choice import compare_scenes, propose_menu
+from jsrua.planning.relations import NeedObservation, resolve
+from .feedback import History, observed_transition, repeated_move
+from .javascript import javascript
+from .receipts import audit_scene_actions
+
+
+def _decision_prefix(events, attempt):
+    """Recover the live four-record window, stopping before the chosen dispatch."""
+    builds, recent = [], []
+    for event in events:
+        kind = event["op"]
+        if kind == "js_program":
+            recent.clear()
+        elif kind == "js_dispatch":
+            recent = [*recent[-1:], event["action"]]
+        elif kind == "js_build":
+            if builds and (event["sources"][0] != builds[-1]["sources"][0]
+                           or event["record"]["action"] is None):
+                builds.clear()
+            if builds and event["step"] == builds[-1]["step"]:
+                builds.pop()
+            builds = [*builds[-3:], event]
+        elif kind == "js_decision" and event["attempt"] == attempt:
+            return builds, recent, event
+    raise ValueError("decision not found")
+
+
+def _stale_scene(history):
+    """Hold the previous scene outputs. Preserve current arm state and actual motion."""
+    previous, row = history.records[-2:]
+    prior, current = previous["state"], row["state"]
+    transition = current["last_transition"]
+    if not transition or row["action"] is None or current["interrupted"] is not None:
+        raise ValueError("need a completed transition")
+    state = dict(current)
+    for key in ("nodes", "evidence", "effects", "pixels", "clipped", "pixel_ranges"):
+        state[key] = prior[key]
+    predictions = [transition["predicted"], *(a["predicted"] for a in transition["alternatives"])]
+    updated = observed_transition(row["idx"], row["action"], predictions, prior, state)
+    state.update(last_transition=updated, forecast_error=updated["error"])
+    return History((*history.observations[:-1], history.observations[-2]),
+                   (*history.records[:-1], dict(row, state=state)))
+
+
+def _offer(history, recent, evaluate, camera):
+    intents, look = propose_menu([history], evaluate)
+    if not intents:
+        if look is not None:
+            check_windows(look, camera)
+        return intents, None, "look_requested" if look is not None else "review_required"
+    try:
+        actions = [resolve(i, history.records[-1]["state"]) for i in intents]
+    except NeedObservation as exc:
+        return intents, None, str(exc)
+    (vote,), reason = compare_scenes([history], evaluate, candidates=actions)
+    if reason is None and repeated_move(recent, vote.action):
+        reason = "repeated_move"
+    return intents, vote, reason
+
+
+def scene_effect(events, ledger, attempt, policy):
+    """One-step diagnostic on an executed decision. No ticket, motion or score rollout.
+
+    The intervention replaces post-build outputs, not raw images. Rebind the
+    same intent, then independently rerun the policy to detect cancellation.
+    """
+    from jsrua.scene.live import source_id
+    events = list(events)
+    audit_scene_actions(events, ledger)
+    builds, recent, row = _decision_prefix(events, attempt)
+    if not any(e["op"] == "js_dispatch" and e["attempt"] == attempt for e in events):
+        raise ValueError("decision was not dispatched")
+    if len(builds) < 2:
+        raise ValueError("need an earlier observation")
+    prev, last = builds[-2:]
+    if (row["checks"] is not None or last["alternatives"] or prev["alternatives"]
+            or last.get("feedback_version") != 2 or last["mode"] not in ("graph", "program")
+            or prev["mode"] != last["mode"] or prev["sources"] != last["sources"]
+            or last["sources"] != row["sources"] or source_id(policy) != row["sources"][1]):
+        raise ValueError("need an unreviewed single scene and matching sources")
+    if any(prev[k] != last[k] for k in ("windows", "next_windows", "check_camera")):
+        raise ValueError("observation windows changed")
+    history = History(tuple(b["readout"] for b in builds), tuple(b["record"] for b in builds))
+    held = _stale_scene(history)
+    with javascript(policy, "policy") as evaluate:
+        intents, vote, reason = _offer(history, recent, evaluate, last["check_camera"])
+        if reason or intents != row["intents"] or any(
+                json.loads(json.dumps(row[k])) != json.loads(json.dumps(v))
+                for k, v in asdict(vote).items()):
+            raise ValueError("could not reproduce factual decision")
+        menu, alternative, stop = _offer(held, recent, evaluate, last["check_camera"])
+    try:
+        fixed = resolve(intents[vote.selected], held.records[-1]["state"])
+        blocked = None
+    except NeedObservation as exc:
+        fixed, blocked = None, str(exc)
+    action = alternative.action if stop is None else None
+    # An index is comparable only for the same ordered menu of commands.
+    ranked = (action is not None and len(vote.candidates) > 1
+              and alternative.candidates == vote.candidates)
+    return dict(step=vote.step, action=vote.action, fixed_intent_action=fixed,
+                fixed_intent_blocked=blocked, held_action=action, held_stop=stop,
+                menu_changed=menu != intents, permission_changed=stop is not None,
+                command_changed=action != vote.action if action is not None else None,
+                ranking_changed=alternative.selected != vote.selected if ranked else None)
 
 
 def boolean_branches(source, entry="predict"):

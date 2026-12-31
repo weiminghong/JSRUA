@@ -10,7 +10,7 @@ from time import perf_counter
 from jsrua.perception.windows import (
     NAME, calibrated_depth, capture, check_windows, evidence, separating_sites, vector,
 )
-from jsrua.planning.choice import ReviewRule, compare_scenes, context, number
+from jsrua.planning.choice import ReviewRule, compare_scenes, number, propose_menu
 from jsrua.planning.relations import NeedObservation, resolve
 from jsrua.runtime.feedback import History, motion_feedback, observed_transition, repeated_move
 from jsrua.runtime.javascript import StageRejected, javascript
@@ -304,21 +304,9 @@ class LiveScene:
         self.attempt += 1
         self.stage = "propose must reference a current node, with local offset instead of xyz"
         with self._evaluate(self.policy, "policy") as evaluate:
-            alternatives = [dict(readout=h.observations[-1], state=h.records[-1]["state"])
-                            for h in self.branches[1:]]
-            raw = evaluate("propose", context(self.history, "program"), alternatives)
-            if raw is None or raw == []:
-                return self._pause("review_required")
-            if type(raw) is dict and set(raw)=={"look"}:
-                return self._pause("review_required", raw["look"])
-            intents = raw if isinstance(raw,list) else [raw]
-            if not 1 <= len(intents) <= 4:
-                raise ValueError("intent count")
-            # An empty selection uses the same all-effects default as omission.
-            # Canonicalize before resolving any branch. The ledger stays strict.
-            for intent in intents:
-                if type(intent) is dict and intent.get("requires") == []:
-                    del intent["requires"]
+            intents, look = propose_menu(self.branches, evaluate)
+            if not intents:
+                return self._pause("review_required", look)
             try:
                 actions = [resolve(i, self.history.records[-1]["state"]) for i in intents]
             except NeedObservation as missing:

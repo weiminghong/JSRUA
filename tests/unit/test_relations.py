@@ -1,5 +1,6 @@
 """Synthetic, task-independent checks for the live JS relation path."""
 import ast
+import json
 from copy import deepcopy
 import unittest
 from unittest.mock import patch
@@ -7,10 +8,12 @@ from unittest.mock import patch
 import numpy as np
 
 from jsrua.planning.relations import resolve, NeedObservation
+from jsrua.planning.choice import readout_effect
+from jsrua.runtime.contrast import scene_effect
 from jsrua.runtime.receipts import audit_scene_actions
 from jsrua.scene.live import LiveScene
 from tests.isolation.mcp_probe import scene_probe
-from tests.unit.test_live import Robot, WINDOWS, fixture_engine, BUILD, GRAPH
+from tests.unit.test_live import Robot, WINDOWS, fixture_engine, BUILD, GRAPH, POLICY
 
 FOLLOW = """function propose(h) {
     return {action:"move_to",arm:"left",node:"end",substeps:3}
@@ -39,6 +42,89 @@ class Relations(unittest.TestCase):
         p = patch("jsrua.scene.live.javascript", fixture_engine)
         p.start()
         self.addCleanup(p.stop)
+        self.enterContext(patch("jsrua.runtime.contrast.javascript", fixture_engine))
+
+    def _pair(self, policy=FOLLOW, mode="program", source=None):
+        robot, events = Robot(), []
+        scene = LiveScene(robot, events.append, mode)
+        scene.reconstruct(source or (GRAPH if mode == "graph" else BUILD), WINDOWS, policy)
+        for _ in range(2):
+            vote = scene.propose()
+            scene.perform(vote["ticket"])
+        ledger = [dict(stateful=True, ok=True, env_steps=3, tool="move_to",
+                       kwargs=dict(xyz=x, arm="left", substeps=3)) for x in robot.calls]
+        return json.loads(json.dumps(events)), ledger
+
+    def test_single_proposal_has_no_rank_but_target_moves(self):
+        self.scene.reconstruct(BUILD, WINDOWS, FOLLOW)
+        self.scene.perform(self.scene.propose()["ticket"])
+        self.scene.propose()
+        with fixture_engine(FOLLOW, "policy") as evaluate:
+            rank = readout_effect(self.scene.history, self.scene.pending[1], evaluate)
+        self.assertIsNone(rank["changed"])
+        self.assertEqual(rank["reason"], "no_comparison")
+        results = []
+        for mode in ("program", "graph"):
+            events, ledger = self._pair(FOLLOW, mode)
+            original = deepcopy(events)
+            effect = scene_effect(events, ledger, 2, FOLLOW)
+            self.assertEqual(events, original)
+            self.assertIsNone(effect["ranking_changed"])
+            self.assertTrue(effect["command_changed"])
+            self.assertFalse(effect["menu_changed"])
+            self.assertEqual(effect["fixed_intent_action"], effect["held_action"])
+            self.assertAlmostEqual(effect["action"]["xyz"][0]-effect["held_action"]["xyz"][0], -.02)
+            results.append(effect)
+        self.assertEqual(*results)
+
+    def test_reproposal_can_cancel_a_changed_binding(self):
+        policy = FOLLOW.replace("substeps:3",
+            "offset:[-h.records.at(-1).state.nodes.end.matrix[12],0,0],substeps:3")
+        events, ledger = self._pair(policy)
+        effect = scene_effect(events, ledger, 2, policy)
+        self.assertNotEqual(effect["action"], effect["fixed_intent_action"])
+        self.assertTrue(effect["menu_changed"])
+        self.assertFalse(effect["command_changed"])
+
+    def test_transition_change_recomputed_without_replaying_motion(self):
+        policy = FOLLOW.replace("return {", """
+            const t = h.records.at(-1).state.last_transition
+            if (t && t.change.delta === 0) return {look:{v:["head",0,0,1,1]}}
+            return {""")
+        events, ledger = self._pair(policy)
+        effect = scene_effect(events, ledger, 2, policy)
+        self.assertEqual(effect["held_stop"], "look_requested")
+        self.assertTrue(effect["permission_changed"])
+        self.assertIsNone(effect["command_changed"])
+        self.assertIsNone(effect["held_action"])
+
+    def test_same_command_menu_can_change_rank(self):
+        # Vary only the readout. Avoid rounding shifts from moving the origin.
+        source = BUILD.replace("root.add(site)", "root.position.set(0,0,1);root.add(site)")
+        events, ledger = self._pair(POLICY, source=source)
+        effect = scene_effect(events, ledger, 2, POLICY)
+        self.assertTrue(effect["ranking_changed"])
+        self.assertTrue(effect["command_changed"])
+
+    def test_changed_menu_does_not_count_as_rank_reversal(self):
+        policy = POLICY.replace("x-dx", "x")
+        events, ledger = self._pair(policy)
+        effect = scene_effect(events, ledger, 2, policy)
+        self.assertIsNone(effect["ranking_changed"])
+
+    def test_scene_contrast_requires_verified_prefix(self):
+        events, ledger = self._pair()
+        with self.assertRaisesRegex(ValueError, "earlier observation"):
+            scene_effect(events, ledger, 1, FOLLOW)
+        with self.assertRaisesRegex(ValueError, "matching sources"):
+            scene_effect(events, ledger, 2, FOLLOW + " ")
+        with self.assertRaisesRegex(ValueError, "native command"):
+            scene_effect(events, ledger[:-1], 2, FOLLOW)
+        # Preserve the resolved command but change the recorded intent.
+        row = next(e for e in events if e["op"] == "js_decision" and e["attempt"] == 2)
+        row["intents"][0]["offset"] = [0,0,0]
+        with self.assertRaisesRegex(ValueError, "reproduce factual"):
+            scene_effect(events, ledger, 2, FOLLOW)
 
     def test_offline_probe_sources(self):
         for mode in ("program", "graph", "snapshot"):

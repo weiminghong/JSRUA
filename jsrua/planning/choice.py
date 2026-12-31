@@ -148,20 +148,43 @@ def readout_effect(history, recorded, evaluate):
     """
     if len(history.records) < 2 or history.records[-1]["idx"] != recorded.step:
         raise ValueError("need the exact observed decision prefix")
+    if decide(history, "program", evaluate, candidates=recorded.candidates) != recorded:
+        raise ValueError("cannot reproduce recorded scores")
+    if len(recorded.candidates) == 1:
+        return dict(step=recorded.step, selected=recorded.selected, frozen=None,
+                    scores=None, changed=None, reason="no_comparison")
     old, current = history.observations[-2:]
     if old.keys() != current.keys() or any(
             not number(value) for row in (old, current) for value in row.values()):
         raise ValueError("incomparable readouts")
 
-    if decide(history, "program", evaluate, candidates=recorded.candidates) != recorded:
-        raise ValueError("cannot reproduce recorded scores")
     frozen = History((*history.observations[:-1], old), history.records)
     alt = decide(frozen, "program", evaluate, candidates=recorded.candidates)
     comparable = not (alt.tied or recorded.tied) and all(
         number(v) for d in (recorded, alt) for p in d.forecasts for v in p.values())
     return dict(step=recorded.step, selected=recorded.selected,
                 frozen=alt.selected, scores=alt.scores,
-                changed=(alt.selected != recorded.selected) if comparable else None)
+                changed=(alt.selected != recorded.selected) if comparable else None,
+                reason=None if comparable else "tie_or_missing")
+
+
+def propose_menu(histories, evaluate):
+    """Shared by live control and one-step replay. No sensor or actuator calls."""
+    alternatives = [dict(readout=h.observations[-1], state=h.records[-1]["state"])
+                    for h in histories[1:]]
+    raw = evaluate("propose", context(histories[0], "program"), alternatives)
+    if raw is None or raw == []:
+        return [], None
+    if type(raw) is dict and set(raw) == {"look"}:
+        return [], raw["look"]
+    intents = raw if isinstance(raw, list) else [raw]
+    if not 1 <= len(intents) <= 4:
+        raise ValueError("intent count")
+    # Empty selections use all effects. Keep recorded intents canonical.
+    for intent in intents:
+        if type(intent) is dict and intent.get("requires") == []:
+            del intent["requires"]
+    return intents, None
 
 
 def compare_scenes(histories, evaluate, *, candidates):
