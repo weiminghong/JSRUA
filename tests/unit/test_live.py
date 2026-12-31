@@ -57,8 +57,8 @@ function build(frame, memory, nodes) {
 """
 POLICY = """
 function propose(h) {
-    const y = h.records.at(-1).state.nodes.end.matrix[13]
-    return [-.01, .01].map(x => ({action:'move_to',arm:'left',xyz:[x,y,.8],substeps:3}))
+    const dx = h.records.at(-1).state.nodes.bar.matrix[12]
+    return [-.01, .01].map(x => ({action:'move_to',arm:'left',node:'bar',tip:'eef',offset:[x-dx,0,-.2],substeps:3}))
 }
 function predict(h,a) {
     return {delta:h.measurements.at(-1).delta - a.xyz[0]}
@@ -260,30 +260,32 @@ class Loop(unittest.TestCase):
         self.scene.begin()
         self.assertIn("ticket", self.scene.propose())
 
-    def test_equal_effect_preference_is_separate_and_logged(self):
+    def test_equal_effects_cannot_be_bypassed_with_prefer(self):
         policy = POLICY.replace("h.measurements.at(-1).delta - a.xyz[0]", "h.effects.at(-1).delta")
         self.build(policy=policy)
         self.assertNotIn("ticket", self.scene.propose())
         self.build(policy=policy + "function prefer(h,a){return a.xyz[0]}")
         offer = self.scene.propose()
-        self.assertEqual(offer["basis"], "preference")
+        self.assertEqual(offer["abstain"], "tie")
+        self.assertNotIn("ticket", offer)
         self.assertEqual(offer["scores"][0], offer["scores"][1])
-        self.assertEqual(offer["selected"], 1)
+        self.build()
+        offer = self.scene.propose()
         self.scene.perform(offer["ticket"])
         call = dict(stateful=True, tool="move_to", ok=True, env_steps=3,
                     kwargs=dict(arm="left", xyz=[.01,0,.8], substeps=3))
         audit_scene_actions(self.log, [call])
         with self.assertRaisesRegex(ValueError, "observation mismatch"):
             audit_scene_actions([*self.log[:-1],dict(self.log[-1],error={})], [call])
-        with self.assertRaisesRegex(ValueError, "ranking"):
-            audit_scene_actions([dict(r,preference=[3,1]) if r.get("basis")=="preference"
+        with self.assertRaisesRegex(ValueError, "preference"):
+            audit_scene_actions([dict(r,preference=[3,1]) if r.get("basis")=="forecast"
                                  else r for r in self.log], [call])
 
     def test_freeze_measurement_preserves_candidates_and_does_not_move(self):
         self.build()
         self.scene.perform(self.scene.propose()["ticket"])
         self.scene.propose()
-        _, recorded = self.scene.pending
+        _, recorded, *_ = self.scene.pending
         with fixture_engine(POLICY, "policy") as evaluate:
             effect = readout_effect(self.scene.history, recorded, evaluate)
         self.assertTrue(effect["changed"])
@@ -320,7 +322,7 @@ class Loop(unittest.TestCase):
         source = BUILD.replace("return {root,", """
             if(Object.values(frame.crops).some(w => w.camera !== 'head')) throw Error()
             const alt = root.clone()
-            alt.position.z += .04
+            alt.children[0].position.z += .04
             return {root, alternatives:[{root:alt, readout:{delta:-delta}}],""")
         policy = POLICY.replace("h.measurements.at(-1).delta",
                                 """(h.records.at(-1).state.evidence['end/check']
@@ -346,7 +348,7 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.robot.calls)
         self.scene.perform(choice["ticket"])
         call = dict(stateful=True, tool="move_to", ok=True, env_steps=3,
-                    kwargs=dict(arm="left", xyz=[-.01,0,.8], substeps=3))
+                    kwargs=dict(arm="left", xyz=self.robot.calls[0], substeps=3))
         actual, = audit_scene_actions(self.log, [call])
         self.assertTrue(actual["changed_primary"])
         self.assertTrue(actual["reviewed"])
@@ -359,7 +361,7 @@ class Loop(unittest.TestCase):
             audit_scene_actions([dict(r, votes=[dict(r["votes"][0], scores=[1,0]), r["votes"][1]])
                                  if r["op"] == "js_before_review" else r for r in self.log], [call])
         self.assertEqual(self.scene.previous_review["step"], 0)
-        self.assertEqual(self.robot.calls, [[-.01,0,.8]])
+        np.testing.assert_allclose(self.robot.calls, [[-.01,0,.8]], atol=1e-12)
         self.scene.reconstruct(source, WINDOWS, POLICY, check_camera="left_wrist")
         self.assertEqual(self.scene.propose()["abstain"], "disagreement")
         for check_depth in (.98, 1.20, np.nan):
@@ -425,8 +427,8 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.scene.queries,1)
 
     def test_gripper_and_episode_boundaries(self):
-        policy = POLICY.replace("action:'move_to',arm:'left',xyz:[x,y,.8],substeps:3",
-                                 "action:'set_gripper',arm:'left',val:x>0?1:0,steps:3")
+        policy = POLICY.replace("action:'move_to',arm:'left',node:'bar',tip:'eef',offset:[x-dx,0,-.2],substeps:3",
+                                 "action:'set_gripper',arm:'left',node:'bar',val:x>0?1:0,steps:3")
         policy = policy.replace("a.xyz[0]", "(a.val*.02-.01)")
         def grip(arm, val, steps):
             self.robot.used += steps

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from jsrua.backends.pyrua.program import capabilities
 from jsrua.runtime.program import dispatch, execute
 from jsrua.backends.pyrua import contract
-from tests.isolation.mcp_probe import GRAPH_PROBE, HistoryProbe
+from tests.isolation.mcp_probe import HistoryProbe, scene_probe
 
 
 class Boundary(unittest.TestCase):
@@ -89,7 +89,7 @@ class Worker(unittest.TestCase):
         from tests.unit.test_live import Robot, BUILD, WINDOWS, POLICY
         robot = Robot()
         robot.scene = LiveScene(robot, lambda event: None)
-        message = execute("def run(robo):\n" + GRAPH_PROBE, capabilities(robot))
+        message = execute("def run(robo):\n" + scene_probe("program"), capabilities(robot))
         self.assertIn("scene program checked", message)
         self.assertEqual(robot.calls, [])
         source = f"""def run(robo):

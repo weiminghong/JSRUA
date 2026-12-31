@@ -6,9 +6,9 @@ callback gets a live robot or a task-specific scoring function.
 """
 from copy import deepcopy
 from dataclasses import dataclass
-import math
 
 from jsrua.runtime.feedback import History
+from .relations import command, forecast_issue, number
 
 
 @dataclass(frozen=True)
@@ -33,39 +33,6 @@ class ReviewRule:
         return (self.mode == "always" or
                 (self.mode == "disagreement" and reason == "disagreement") or
                 (self.mode == "scheduled" and step in self.steps))
-
-
-def number(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
-def command(action):
-    if type(action) is not dict or action.get("arm") not in ("left", "right"):
-        raise ValueError("invalid arm")
-    kind = action.get("action")
-    if kind == "move_to":
-        fields = {"action", "arm", "xyz", "substeps"}
-        if "quat" in action:
-            fields.add("quat")
-        for key, n in (("xyz", 3), ("quat", 4)):
-            if key not in fields:
-                continue
-            v = action.get(key)
-            if type(v) is not list or len(v) != n or not all(map(number, v)):
-                raise ValueError("invalid pose")
-            if key == "quat" and abs(math.hypot(*v) - 1) > .001:
-                raise ValueError("invalid rotation")
-        count = action.get("substeps")
-    elif kind == "set_gripper":
-        fields = {"action", "arm", "steps", "val"}
-        if not number(action.get("val")) or not 0 <= action["val"] <= 1:
-            raise ValueError("invalid opening")
-        count = action.get("steps")
-    else:
-        raise ValueError("unsupported action")
-    if set(action) != fields or type(count) is not int or not 1 <= count <= 50:
-        raise ValueError("invalid command fields or duration")
-    return deepcopy(action)
 
 
 def context(history, mode):
@@ -97,7 +64,6 @@ class Decision:
     selected: int
     tied: bool
     without: dict
-    preference: tuple | None = None
 
     @property
     def action(self):
@@ -110,7 +76,7 @@ def command_echo(actions, forecasts):
     varying = [v for v in columns if len(set(v)) > 1]
     if not varying:
         return False
-    targets = [tuple(a["xyz"][i] if "xyz" in a else a["val"] for a in actions)
+    targets = [tuple(a["xyz"][i] if "xyz" in a else a.get("val", a.get("delta_yaw_deg")) for a in actions)
                for i in range(3)]
     return any(v in targets for v in varying)
 
@@ -125,16 +91,20 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         return evaluate(name, *deepcopy((state, *args)))
 
     proposals = call("propose") if candidates is None else list(candidates)
-    if type(proposals) is not list or not 2 <= len(proposals) <= 4:
-        raise ValueError("expected two to four alternatives")
+    # Singletons are accepted only after the live scene has bound an intent.
+    minimum = 1 if candidates is not None and "pixel_ranges" in history.records[-1]["state"] else 2
+    if type(proposals) is not list or not minimum <= len(proposals) <= 4:
+        raise ValueError("expected a relation or a comparison")
     actions = tuple(map(command, proposals))
     if any(a in actions[:i] for i, a in enumerate(actions)):
         raise ValueError("duplicate action")
     effects = history.records[-1]["state"].get("effects")
     current = effects if effects is not None else history.observations[-1]
     predictions = tuple(call("predict", a) for a in actions)
+    if len(actions) == 1 and predictions == (None,):
+        predictions = ({},)
     for p in predictions:
-        if type(p) is not dict or not 1 <= len(p) <= 6 or not set(p) <= set(current):
+        if type(p) is not dict or not int(len(actions) > 1) <= len(p) <= 6 or not set(p) <= set(current):
             raise ValueError("forecast outside measured fields")
         if p.keys() != predictions[0].keys() or not all(v is None or number(v) for v in p.values()):
             raise ValueError("incomparable forecasts")
@@ -156,16 +126,9 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         best = max(values)
         return values, values.index(best), values.count(best) > 1
 
+    if len(actions) == 1:
+        return Decision(history.records[-1]["idx"], actions, predictions, (0.,), 0, False, {})
     scores, winner, tied = rank(predictions)
-    preference = None
-    # Do not invent object motion just to distinguish alternative approaches.
-    # A separate geometric preference is eligible only for identical forecasts.
-    if effects is not None and all(p == predictions[0] for p in predictions):
-        values = tuple(call("prefer", a) for a in actions)
-        if all(map(number, values)):
-            preference = values
-            best = max(values)
-            winner, tied = values.index(best), values.count(best) > 1
     # Replace one varying readout with its measured value in every branch.
     # A tie is recorded separately from a strict change of preference.
     without = {}
@@ -176,7 +139,7 @@ def decide(history: History, mode, evaluate, *, candidates=None, diagnose=True):
         values, pick, draw = rank(alt)
         without[key] = dict(scores=values, selected=pick, tied=draw)
     return Decision(history.records[-1]["idx"], actions, predictions, scores,
-                    winner, tied, without, preference)
+                    winner, tied, without)
 
 
 def readout_effect(history, recorded, evaluate):
@@ -201,17 +164,10 @@ def readout_effect(history, recorded, evaluate):
                 changed=(alt.selected != recorded.selected) if comparable else None)
 
 
-def compare_scenes(histories, evaluate, *, candidates=None):
+def compare_scenes(histories, evaluate, *, candidates):
     """Vary only the latest scene. Never let a branch replace the action menu."""
     if not 1 <= len(histories) <= 3:
         raise ValueError("expected one to three interpretations")
-    if candidates is None:
-        alternatives = [dict(readout=h.observations[-1], state=h.records[-1]["state"])
-                        for h in histories[1:]]
-        candidates = evaluate("propose", deepcopy(context(histories[0], "program")),
-                              deepcopy(alternatives))
-        if type(candidates) is not list:
-            raise ValueError("expected an action array")
     decisions = []
     for h in histories:
         if h.records[:-1] != histories[0].records[:-1] or h.observations[:-1] != histories[0].observations[:-1]:
@@ -225,10 +181,10 @@ def compare_scenes(histories, evaluate, *, candidates=None):
         if decisions and d.forecasts[0].keys() != decisions[0].forecasts[0].keys():
             raise ValueError("incomparable scene predictions")
         decisions.append(d)
-    if any(h.records[-1]["state"].get("effects",h.observations[-1]).get(k) is None
-           or any(p[k] is None for p in d.forecasts)
-           for h, d in zip(histories, decisions) for k in d.forecasts[0]):
-        return decisions, "missing"
+    for h,d in zip(histories, decisions):
+        issue = forecast_issue(h.records[-1]["state"], d.forecasts)
+        if issue:
+            return decisions, issue
     if any(command_echo(d.candidates, d.forecasts) for d in decisions):
         return decisions, "command_echo"
     if any(d.tied for d in decisions):

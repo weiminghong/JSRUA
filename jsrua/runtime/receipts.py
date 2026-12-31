@@ -8,11 +8,11 @@ from collections.abc import Mapping
 
 def planned_count(command, waypoints):
     """RPent downsamples long paths but never pads short ones. Jaw steps are exact."""
-    if command["action"] == "move_to":
+    if command["action"] in ("move_to", "rotate_wrist"):
         if type(waypoints) is not int or not 0 <= waypoints <= command["substeps"]:
             raise ValueError("missing or inconsistent waypoint count")
         return waypoints
-    if command["action"] != "set_gripper" or waypoints is not None:
+    if command["action"] not in ("set_gripper", "release") or waypoints is not None:
         raise ValueError("unexpected primitive receipt")
     return command["steps"]
 
@@ -94,14 +94,24 @@ def matched_replay(history, proposed, receipts, evaluate):
     return results
 
 
-def _check_vote(vote, menu, step):
+def _check_vote(vote, menu, step, *, bound=False):
     from jsrua.planning.choice import number
     scores = vote["scores"]
     if (vote["step"] != step or vote["candidates"] != menu or
-            not 2 <= len(menu) <= 4 or len(scores) != len(menu) or
+            not (1 if bound else 2) <= len(menu) <= 4 or len(scores) != len(menu) or
             len(vote["forecasts"]) != len(menu) or not all(map(number, scores))):
         raise ValueError("inconsistent review inputs")
     pref = vote.get("preference")
+    if bound and (pref is not None or (len(menu)==1 and scores[0] != 0)):
+        raise ValueError("unexpected preference or relation score")
+    if bound:
+        forecasts = vote["forecasts"]
+        for i, forecast in enumerate(forecasts):
+            if (not isinstance(forecast, dict) or (len(menu) > 1 and not forecast)
+                    or forecast.keys() != forecasts[0].keys()
+                    or any(v is not None and not number(v) for v in forecast.values())
+                    or any(forecast == forecasts[j] and scores[i] != scores[j] for j in range(i))):
+                raise ValueError("inconsistent forecast scores")
     if pref is not None:
         if (len(pref) != len(menu) or not all(map(number,pref)) or len(set(scores)) != 1
                 or any(p != vote["forecasts"][0] for p in vote["forecasts"])):
@@ -120,12 +130,13 @@ def audit_scene_actions(events, ledger):
     A call without a complete transition is reported separately.
     """
     from .feedback import motion_feedback, repeated_move
+    from jsrua.planning.relations import NeedObservation, resolve, forecast_issue
     motions = iter(row for row in ledger if row["stateful"])
     recent = []
     summary = []
     prior = decision = active = None
     revision = last = 0
-    build = expected = stop = interrupted = None
+    build = expected = stop = interrupted = bound = None
     for row in events:
         op = row["op"]
         if op == "js_program":
@@ -136,6 +147,9 @@ def audit_scene_actions(events, ledger):
                 raise ValueError("incomplete transition or revision gap")
             if stop or row["record"]["state"].get("interrupted") != interrupted:
                 raise ValueError("stop evidence mismatch")
+            if (expected is not None and bound and build["mode"] != "snapshot"
+                    and build["sources"][0] != row["sources"][0]):
+                raise ValueError("missing post-action observation")
             if expected is not None and build["sources"][0] == row["sources"][0]:
                 from jsrua.scene.live import prediction_error
                 step, action, predicted = expected
@@ -147,13 +161,33 @@ def audit_scene_actions(events, ledger):
                                   observed=actual, error=error, change=prediction_error(actual, before))
                 if "interrupted" in build["record"]["state"]:
                     transition["movement"] = motion_feedback(action, build["record"]["state"]["arms"], state["arms"])
+                if "next_windows" in build:
+                    transition["action"] = action
+                    unavailable = set(state["clipped"]).union(build["record"]["state"]["clipped"])
+                    transition["change"] = prediction_error(actual, before, unavailable)
+                    error = transition["error"] = prediction_error(actual, predicted, state["clipped"])
                 if (step != row["step"] or row["record"]["idx"] != step
                         or row["record"]["action"] != action or row["error"] != error
                         or state["forecast_error"] != error or state["last_transition"] != transition):
                     raise ValueError("forecast observation mismatch")
             expected = stop = None
             revision, build = row["revision"], row
+            if bound is not None and bound != ("next_windows" in build):
+                raise ValueError("scene protocol changed mid-episode")
+            bound = "next_windows" in build
+            if bound != ("pixel_ranges" in build["record"]["state"]):
+                raise ValueError("scene evidence missing")
+            if bound:
+                from jsrua.scene.live import prediction_ranges
+                state = build["record"]["state"]
+                if prediction_ranges(state["pixels"], build["windows"], build["next_windows"]) != state["pixel_ranges"]:
+                    raise ValueError("inconsistent measurement extent")
             prior = decision = None
+        elif op == "js_pause":
+            if (not build or active or prior or row["attempt"] <= last or row["revision"] != revision
+                    or row["step"] != build["step"] or row["sources"] != build["sources"]):
+                raise ValueError("invalid observation pause")
+            last, decision = row["attempt"], None
         elif op == "js_before_review":
             if prior or active:
                 raise ValueError("review without closing the previous choice")
@@ -166,12 +200,23 @@ def audit_scene_actions(events, ledger):
                     or (prior is None) != (row["checks"] is None)):
                 raise ValueError("out of order decision")
             last = row["attempt"]
+            if bound:
+                intents = row.get("intents")
+                if (not isinstance(intents,list) or
+                        row.get("basis") != ("relation" if len(intents)==1 else "forecast")):
+                    raise ValueError("missing intent")
+                try:
+                    resolved = [resolve(i,build["record"]["state"]) for i in intents]
+                except NeedObservation as exc:
+                    raise ValueError("unsupported intent") from exc
+                if list(row["candidates"]) != resolved:
+                    raise ValueError("scene target mismatch")
             for vote in (row, *row["alternatives"]):
-                _check_vote(vote, row["candidates"], row["step"])
+                _check_vote(vote, row["candidates"], row["step"], bound=bound)
             if row["checks"] is not None:
                 from jsrua.perception.windows import separating_sites
                 for vote in prior["votes"]:
-                    _check_vote(vote, row["candidates"], row["step"])
+                    _check_vote(vote, row["candidates"], row["step"], bound=bound)
                 if (not prior or prior["attempt"] != last or prior["step"] != row["step"]
                         or prior["revision"] != revision or prior["sources"] != row["sources"]
                         or len(row["checks"]) != len(row["initial"])
@@ -187,6 +232,17 @@ def audit_scene_actions(events, ledger):
                 raise ValueError("unapproved dispatch")
             i = decision["selected"]
             cmd = decision["candidates"][i]
+            if bound:
+                try:
+                    for branch in build["alternatives"]:
+                        if resolve(decision["intents"][i], branch["record"]["state"]) != cmd:
+                            raise ValueError("ambiguous target")
+                except NeedObservation as exc:
+                    raise ValueError("unverified scene hypothesis") from exc
+                for vote in (decision, *decision["alternatives"]):
+                    if (forecast_issue(build["record"]["state"], vote["forecasts"]) or
+                            (len(decision["candidates"])>1 and not all(vote["forecasts"]))):
+                        raise ValueError("unsupported visual prediction")
             if "effects" in build["record"]["state"]:
                 from jsrua.planning.choice import command_echo
                 if "interrupted" in build["record"]["state"] and repeated_move(recent, cmd):
@@ -244,6 +300,8 @@ def audit_scene_actions(events, ledger):
                         or (not count and row["observed"] is not None)):
                     raise ValueError("invalid stop evidence")
             stop = None
+    if expected is not None and bound and build["mode"] != "snapshot":
+        raise ValueError("missing post-action observation")
     if active or prior or stop or next(motions, None) is not None:
         raise ValueError("missing receipt or unaccounted motion")
     return summary

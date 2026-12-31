@@ -45,6 +45,53 @@ function fitSite(matches) {
     return {point, error_px, gap_m, determinant}
 }
 
+// Fit a bounded node-local offset to arbitrary JS costs without robot callbacks.
+function solveLocal(initial, radius, cost, iterations=12) {
+    if (!Array.isArray(initial) || initial.length!==3 || !initial.every(Number.isFinite) ||
+        !(radius>0) || !Number.isFinite(radius) || !Number.isInteger(iterations) ||
+        iterations<1 || iterations>32) throw Error("local search bounds")
+    const score = x => {
+        const v = cost(x.slice())
+        if (!Number.isFinite(v)) throw Error("nonfinite cost")
+        return v
+    }
+    let offset=initial.slice(), value=score(offset), step=radius
+    for (let k=0; k<iterations; ++k) {
+        let improved=false
+        for (let i=0; i<3; ++i) for (const sign of [-1,1]) {
+            const trial=offset.slice()
+            trial[i]+=step*sign
+            if (Math.abs(trial[i]-initial[i])>radius) continue
+            const next=score(trial)
+            if (next<value) { value=next; offset=trial; improved=true }
+        }
+        if (!improved) step*=.5
+    }
+    return {offset,value}
+}
+
+// Image-space measurements retain support even when their centroid is plausible.
+function trackPixels(crop, accept) {
+    let row=0, col=0, count=0, clipped=false
+    const h=crop.rgb.length, w=crop.rgb[0].length
+    for (let r=0;r<h;r++) for (let c=0;c<w;c++) {
+        if (!accept(crop.rgb[r][c],crop.depth[r][c],r,c)) continue
+        row+=r; col+=c; count++
+        if (r===0 || c===0 || r===h-1 || c===w-1) clipped=true
+    }
+    return {row:count?crop.rc[0]+row/count:null, col:count?crop.rc[1]+col/count:null,
+            count, clipped}
+}
+
+function projectSite(crop, xyz) {
+    const p=new THREE.Vector3(...xyz).applyMatrix4(new THREE.Matrix4().set(...crop.E.flat(),0,0,0,1))
+    if (!(p.z>0)) return null
+    const depth=p.z
+    p.applyMatrix3(new THREE.Matrix3().set(...crop.K.flat()))
+    const row=p.y/p.z-crop.rc[0], col=p.x/p.z-crop.rc[1]
+    return {row,col,depth,inside:row>=0 && col>=0 && row<crop.depth.length && col<crop.depth[0].length}
+}
+
 // Executed in the disposable JS context. All results are untrusted data.
 function extract(scene, graph) {
     const primary = components(scene, graph)
@@ -76,7 +123,12 @@ function graphNode(node) {
         return component(node, null)
     }
     if (Array.isArray(node)) node = {xyz:node}
-    const {parent=null, site=false, bounds=null, xyz, matrix, ...extra} = node
+    const {parent=null, site=false, bounds=null, xyz, matrix, local, ...extra} = node
+    if (local !== undefined) {
+        if (Object.keys(extra).length || !parent || matrix!==undefined || xyz!==undefined)
+            throw Error("ambiguous local node")
+        return {parent,site,bounds,local}
+    }
     if (Object.keys(extra).length || (matrix === undefined) === (xyz === undefined))
         throw Error("expected xyz or matrix")
     if (matrix !== undefined) return {parent,site,bounds,matrix}
@@ -90,8 +142,29 @@ function components(scene, graph) {
     if (graph) {
         if (!nodes || Array.isArray(nodes)) throw Error("expected node dictionary")
         const out = Object.create(null)
+        const localNodes = Object.create(null)
         for (const [key, node] of Object.entries(nodes)) out[key] = graphNode(node)
-        return {nodes:out, readout, memory, windows}
+        // Flat graphs can express identical parent-relative transforms.
+        const active=new Set()
+        function world(id) {
+            const n=out[id]
+            if (!n || active.has(id)) throw Error("invalid parent chain")
+            if (!n.matrix) {
+                active.add(id)
+                const v=n.local
+                localNodes[id]=v
+                if (!Array.isArray(v) || ![3,16].includes(v.length) || !v.every(Number.isFinite))
+                    throw Error("invalid local transform")
+                const local=v.length===3 ? new THREE.Matrix4().makeTranslation(...v)
+                                         : new THREE.Matrix4().fromArray(v)
+                n.matrix=world(n.parent).multiply(local).toArray()
+                delete n.local
+                active.delete(id)
+            }
+            return new THREE.Matrix4().fromArray(n.matrix)
+        }
+        for (const id of Object.keys(out)) if (out[id].local!==undefined) world(id)
+        return {nodes:out, localNodes, readout, memory, windows}
     }
     if (!(root instanceof THREE.Object3D)) throw Error("expected Three.js root")
     root.updateMatrixWorld(true)

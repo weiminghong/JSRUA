@@ -25,6 +25,13 @@ grasp. The commands target a simulator.
   in a fresh context and returns 1–6 named scalar visual measurements of the
   object or interaction. Use null for unknowns. The host repeats the same
   measurement after motion and passes the result to build as `frame.effects`.
+  Alternatively return `{effects,pixels,clipped}`. Declare global pixel
+  measurements with `pixels:{u:["view","col"]}` or the row equivalent.
+  Mark unreliable keys in `clipped`. Their errors are unknown. The policy
+  sees the next crop's coordinate ranges. `trackPixels(crop,accept)` returns
+  the global centroid, count and boundary flag for pixels accepted by
+  `accept(rgb,depth,r,c)`. `projectSite(crop,xyz)` returns local image
+  coordinates, depth and an inside flag, or null behind the camera.
 - `build(frame,memory,previousNodes)` receives the current step, actual arm
   poses and gripper commands, incoming command if known and named crops. Each
   crop has RGB bytes, optical-axis depth in metres or null, origin rc, camera
@@ -46,6 +53,9 @@ grasp. The commands target a simulator.
   It can edit previousNodes and run arbitrary JS with the same math functions.
   A detached Object3D, a world xyz array or a record with xyz in place of
   matrix is normalized to the same format. Nested Object3D trees are rejected.
+  For a child that follows its parent, use `{parent:"frame",local:[x,y,z]}`
+  or a 16-number local transform. This form persists in previousNodes.
+  The policy always receives the composed world matrix.
 - Readouts are 1–24 named scalar estimates or null. Memory is a JSON object
   bounded to 8192 serialized characters. Optional windows apply to the next
   observation. Rebuilding the same step starts from the pre-frame memory.
@@ -57,25 +67,49 @@ grasp. The commands target a simulator.
 
 ## Data entering control
 
-A separate JS source defines `propose(h,alternatives)`, `predict(h,a)` and
-`value(h,p)`. Each stage starts in a fresh JS context. The history h contains
+A separate JS source defines `propose(h,alternatives)` and, for comparisons,
+`predict(h,a)` and `value(h,p)`. Each stage starts in a fresh JS context. The history h contains
 up to four aligned measurements and records. A record has idx, incoming action
 and state with arms, nodes, evidence and primary forecast errors. The proposal
 stage can inspect the additional interpretations as an array of {readout,state}.
 
-Propose 2–4 distinct commands. Allowed forms are `move_to` with arm, xyz,
-optional quat and substeps, and `set_gripper` with arm, val and steps. Use world
-EEF coordinates in metres, quaternion wxyz and 1–50 native steps. A gripper
-command of 0 closes and 1 opens. Forecast the next values of a common subset
-of keys from `h.effects`, the observer history. Higher finite utility wins.
-Identical forecasts share a score. Only when all predictions are identical
-may `prefer(h,a)` rank commands separately. Such choices are logged as
-preference. Missing evidence, unresolved ties, exact varying command copies
-and disagreement withhold a ticket. A transformed command or constant observer
+For one geometric goal, return one intent. For example, given an existing
+component named `part` and a visual measurement named `u`:
+
+```js
+function propose(h) {
+    return {action:"move_to", arm:"left", node:"part", offset:[0,0,0],
+            requires:["u"], substeps:3}
+}
+```
+
+The host transforms the local offset through the current part and converts
+the TCP goal to world EEF coordinates using the measured tool offset and
+optional target quaternion (wxyz). Use `tip:"eef"` for an EEF goal.
+World xyz is rejected in intents. Optional `limit_m` caps EEF translation.
+`solveLocal(initial,radius,cost)` searches a bounded 3D box for a low-cost
+offset using the policy's cost. It returns {offset,value} without certifying
+feasibility. Wrist rotation takes `rotate_wrist`, delta_yaw_deg and substeps.
+`set_gripper` and `release` take val and steps. Use 1–50 steps or substeps.
+All forms require arm and node. Required measurements default to all effects.
+Optional `within_m` bounds the distance from TCP to the node and `tolerance_m`
+requires a matching surface depth residual. Neither proves contact.
+
+Return [] to pause or {look:windows} to request a new crop. A successful
+reframe consumes one query at the same step. Propose again after reobserved.
+At most one such reframe per step is available while source is installed.
+
+For 2–4 distinct intents forecast a common nonempty subset of `h.effects`
+for every resolved command. Higher finite utility wins. Identical forecasts
+share a score. Missing or clipped required evidence, out-of-view pixel
+predictions, tied winners, exact varying command copies and inconsistent
+selected targets across scene interpretations withhold a ticket. A single
+intent needs no prediction and never counts as a forecast comparison.
+A transformed command or constant observer
 can still be uninformative. Compare predictions with persistence and inspect
 the actual images before claiming object tracking or contact.
 
-The latest `state.last_transition` contains its step, before, predicted,
+The latest `state.last_transition` contains its step, action, before, predicted,
 observed, error and change. Only the dispatched candidate gets measured.
 Movement reports actual EEF displacement and the remaining target offset in
 metres. Two consecutive completed identical moves in one run require review

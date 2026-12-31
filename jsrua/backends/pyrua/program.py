@@ -173,5 +173,6 @@ def dispatch_choice(robo, decision):
     if state.terminated or state.truncated or state.step != decision.step:
         raise ValueError("stale decision or episode ended")
     args = command(decision.action)
-    primitive = {"move_to": robo.move_to, "set_gripper": robo.set_gripper}[args.pop("action")]
+    # command() above accepts only the audited native motion primitives.
+    primitive = getattr(robo, args.pop("action"))
     return primitive(**args)

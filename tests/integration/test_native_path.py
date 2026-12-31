@@ -18,7 +18,7 @@ from tests.unit.test_live import BUILD, POLICY, WINDOWS, fixture_engine
 
 GRIP = """
 function propose(h) {
-    return [0,1].map(val => ({action:'set_gripper',arm:'left',val,steps:3}))
+    return [0,1].map(val => ({action:'set_gripper',arm:'left',node:'end',val,steps:3}))
 }
 function predict(h,a) { return {delta:h.effects.at(-1).delta*(1+a.val)} }
 function value(h,p) { return -p.delta }
@@ -82,8 +82,8 @@ class NativeBackend(Backend):
 
     def execute_tool(self, name, args):
         envelope = {}
-        if name in ("move_to", "set_gripper"):
-            fn = self.prim.move_to if name == "move_to" else self.prim.set_gripper
+        if name in ("move_to", "set_gripper", "rotate_wrist", "release"):
+            fn = getattr(self.prim, name)
             envelope["log"] = dict(result=fn(**args))
             self.sensor.step += 1
         elif name != "view_env_state":
@@ -96,7 +96,7 @@ class NativeBackend(Backend):
 @unittest.skipUnless(os.environ.get("RPENT_ROOT") and importlib.util.find_spec("pyrualean"),
                      "requires RPENT_ROOT and PyRUA-Lean")
 class NativePath(unittest.TestCase):
-    def check_path(self, length, expected, interrupt=None, *, grip=False):
+    def check_path(self, length, expected, interrupt=None, *, grip=False, policy=None):
         from pyrualean.robotwin import RobotwinRobot
         backend = NativeBackend(length, interrupt)
         robot = RobotwinRobot(backend, primitives="no-vla")
@@ -105,7 +105,7 @@ class NativePath(unittest.TestCase):
         transport = (nullcontext() if sys.platform == "linux" else
                      patch("jsrua.scene.live.javascript", fixture_engine))
         with transport:
-            scene.reconstruct(BUILD, WINDOWS, GRIP if grip else POLICY)
+            scene.reconstruct(BUILD, WINDOWS, policy or (GRIP if grip else POLICY))
             event = scene.perform(scene.propose()["ticket"])
         np.testing.assert_allclose([q[6 if grip else 0] for q in backend.env.samples], expected)
         ledger = [row.to_dict() for row in robot._ledger.records]
@@ -133,3 +133,9 @@ class NativePath(unittest.TestCase):
 
     def test_interrupted_gripper(self):
         self.check_path(0, [2/3,1/3], interrupt=2, grip=True)
+
+    def test_native_wrist_and_release(self):
+        self.check_path(2, [0,6], policy="""function propose(){
+            return {action:'rotate_wrist',arm:'left',node:'end',delta_yaw_deg:5,substeps:3}}""")
+        self.check_path(0, [1,1,1], grip=True, policy="""function propose(){
+            return {action:'release',arm:'left',node:'end',val:1,steps:3}}""")

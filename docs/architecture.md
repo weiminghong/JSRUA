@@ -6,7 +6,12 @@
 同样大小的重建误差，可能只改变外观，也可能改变应该先移动哪只手、移动多远，
 或是否应继续。只优化整幅图的重建质量，不能说明有限的观测预算应该花在哪里。
 
-**待证主张**　在同样的动作候选、可用相机、模型与调用预算下，让智能体提出
+**待证主张**　让智能体把操作位置写成相对可观测部件的局部关系，执行后重测
+该部件并重新求解，有机会减少沿用旧坐标造成的偏差。对照应固定同一份观测、
+关系和动作预算，比较保留上次世界坐标与重新求解的下一步偏差和真实任务结果。
+仅凭目标发生变化不能推出效果更好。
+
+**进一步的问题**　在同样的动作候选、可用相机、模型与调用预算下，让智能体提出
 多个与当前观测相容的局部解释，比较这些解释对下一条指令的影响，并针对有分歧
 的部位追加核验，有机会减少不改变控制的观测，同时维持或提高操作成功率。
 这是对 RUA 运行机制的假设。现有实现检查结构和读数是否对齐，几何解释是否真的
@@ -21,12 +26,14 @@
 
 ```text
 session.toolkit → isolated.run_program → Python worker → capabilities
-   scene.reconstruct → capture → isolated QuickJS build → extract → validate
+   scene.reconstruct → capture → isolated QuickJS observe → build → extract → validate
    scene.components → current state and alternative interpretations
-   scene.propose → one menu → predict and value per interpretation
+   scene.propose → pause / reframe / resolve node-local intents
+       one intent → check the same target across interpretations
+       several intents → predict and value per interpretation on one menu
        strict disagreement → optional reserved depth → rescore same menu
        missing evidence, tie or unresolved disagreement → no ticket
-   scene.perform → consume ticket → dispatch_choice → native PyRUA primitive
+   scene.perform → consume ticket → recheck target → dispatch_choice → native PyRUA primitive
        incomplete receipt → stop and inspect
        complete receipt → refresh before any further command
 ```
@@ -38,6 +45,7 @@ session.toolkit → isolated.run_program → Python worker → capabilities
 | [windows](../jsrua/perception/windows.py) | 读取当前画面与标定，裁剪，投影指定的表面位置 |
 | [extract](../jsrua/runtime/extract.js) | 遍历真实 Three.js 对象，提取层级、变换和局部范围 |
 | [live](../jsrua/scene/live.py) | 当前估计、可能解释、最多四帧历史、动作后修订和失效处理 |
+| [relations](../jsrua/planning/relations.py) | 按部件求解目标，换算工具偏移，核验所需观测、距离与预测范围 |
 | [choice](../jsrua/planning/choice.py) | 生成一次候选、分支预测与打分、动作分歧、离线读数干预 |
 | [JS worker](../jsrua/runtime/js_worker.py) | 限时 QuickJS 上下文、固定 Three.js 依赖、独立编译 |
 | [limits](../jsrua/runtime/limits.py) | Linux 进程资源限制和系统调用许可清单 |
@@ -46,6 +54,20 @@ session.toolkit → isolated.run_program → Python worker → capabilities
 局部参考系。纹理、灯光、完整桌面和全场景网格无需进入控制上下文。和运动路径
 相关的遮挡及障碍依然重要。没有观测不能解释为空闲空间。图像由原生接口读取，
 JS 只接收裁剪的区域。主链不请求 world_map，不构建点云，不使用视频生成器或 VLA。
+
+## 从关系到指令
+
+模型在 JS 中自行确定测量函数、部件原点和姿态、局部目标及适用条件。
+移动目标由当前部件的世界变换作用于局部偏移得到，宿主按机械臂实际工具偏移和
+目标姿态换算成末端坐标。模型也可用 `solveLocal` 搜索使自写代价较低的局部偏移。
+旋腕和夹爪指令只检查引用部件和观测条件，角度和开度由策略给出。没有隐藏的
+接触标签或任务专用求解器。单目标直接求解，日志记录为 relation。多目标必须
+比较可复测的预测，记录为 forecast。两者分开统计。
+
+若目标缺测或被裁切，可由策略请求同一步重新取景。重新取景消耗查询预算，
+不会推进动作或追加历史帧。多个解释若对所选指令算出不同坐标，先停止，允许
+模型重新估计。动态图的局部变换与 Three.js 层级都能把父部件的修正传给子部件。
+单看目标随部件变化，只能验证两侧都有这项能力。
 
 ## 分歧如何进入控制
 
@@ -70,7 +92,8 @@ JS 只接收裁剪的区域。主链不请求 world_map，不构建点云，不�
 动作完整执行后，下一次构造可读取上次核验的深度和步号。每次只把真实动作写入
 历史。其他解释的分数可以用于审计，不会以执行结果的身份进入下一帧。
 
-补看指宿主针对分歧追加的一次深度查询。相机帧已经由环境记录。额外查询节省的
+预留视角复核指宿主针对分歧追加的一次深度查询。它和主动重新取景共用计数，
+应按日志类别分开报告。相机帧已经由环境记录。额外查询节省的
 计算、工具成本和实际移动相机的成本须分开统计。原始任务卡可能已含对应 RGB，
 外层 Program 也能主动查阅相机。只能保证本次 build 的自动裁剪排除了预留相机，
 不能声称模型从未见过该视角。模型也可能靠评分偏好达成一致，不能把一致解释为
@@ -93,7 +116,7 @@ C 允许外层程序原样重交源码。同源重交若能复现 D，不能把�
 追加和相同预算预排的随机追加。宿主通过 `ReviewRule` 选择 `never`、`always`、
 `disagreement` 或 `scheduled` 并指定可选总预算。最后一种接收执行前已选定的步号，
 不从结果倒推采样。实际查询次数还取决于早停、重建和相机可用性，需要单独报告。
-这些代码尚未完成验证，未运行任务评测。
+合成测试只能验证调用与计数逻辑，任务效果待验证。
 同时报告未见任务的成功率、原语次数、模型调用与 token、额外相机读取次数、耗时、
 拒绝率、错误放行率。若查询减少来自更多停机，或者等预算随机查询同样有效，
 主张不成立。另统计模型是否自行提出可区分的解释。模型只给单一解释时不会触发分歧，
@@ -102,13 +125,13 @@ C 允许外层程序原样重交源码。同源重交若能复现 D，不能把�
 两侧均由模型编写 observe(crops)，每次只接收当前相机裁剪。场景构造可使用
 机器人状态和历史，预测字段限于可复测的视觉量。完成一条原语后，宿主重跑
 观察函数并保存实测变化和预测误差。策略可以一次连续决策多条原语。是否根据
-误差改变下一步仍需核验。候选预测完全相同时，单独记录 prefer 选择。检出
+误差改变下一步仍需核验。最优候选打平时暂停，没有额外偏好排序。检出
 直接复制目标值不能排除间接复制，也不能证明视觉量测到了目标物或发生了接触。
 
 每次选择记录真实步号、场景版本、来源摘要、候选、预测、分数和执行回执。
 用 `audit_scene_actions` 对齐宿主记录与完整 PyRUA Ledger，逐条核实候选、
 实际指令以及环境步数。工具反馈只含部分记录，不可替代完整账本。额外深度
-读取数只统计宿主复核。统计总读取成本还需计入外层程序和构造过程的调用。
+查询数包含宿主复核和同一步重新取景。统计总读取成本还需计入外层程序和构造过程的调用。
 原生笛卡尔移动的 substeps 限定路径采样数的上限。规划出的路径较短时，必须
 核实实际路径长度、已执行数、机器人动作计数增量和原生账本四者一致，且末端
 确实抵达目标。夹爪按指定步数插值。任务达标导致的提前终止仍按原生评测器
@@ -117,6 +140,12 @@ C 允许外层程序原样重交源码。同源重交若能复现 D，不能把�
 分数对变量的敏感性。历史分叉之后没有另一条真实轨迹，不能推算成功率。
 
 ## 参考与边界
+
+[ReKep](https://github.com/huangwl18/ReKep/blob/main/main.py)
+启发了观测更新后重新求解操作关系的流程。
+[WorldRUA](https://github.com/WURO-AI/WorldRUA/blob/main/rsr/runtime/program.py)
+提供了将模型程序和宿主执行分开的参考。这里仅支持局部几何求解与动作边界反馈，
+没有复现完整的轨迹优化或物理模拟。
 
 [AuraWorld](https://github.com/NoizAI/AuraWorld/blob/main/aura/proxy/page/shell.js)
 提供了自由编写 Three.js 后遍历实际场景的参考。

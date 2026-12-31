@@ -52,15 +52,35 @@ class HistoryProbe:
 """
 
 
-GRAPH_PROBE = """    s=robo.scene
-    source='''function observe(crops) { return {signal:crops.crop.rgb[0][0][0]} }
-    function build(frame) {
+def scene_probe(mode, *, move=False):
+    """One offline protocol fixture shared by worker and loopback MCP checks."""
+    if mode == "graph":
+        body = """return {nodes:{patch:{xyz:frame.arms.left.eef_pos}},readout:frame.effects}"""
+    elif mode in ("program", "snapshot"):
+        body = """
         const root = new THREE.Group()
         root.name = 'patch'
-        return {root,readout:{signal:frame.crops.crop.rgb[0][0][0]}}
+        root.position.fromArray(frame.arms.left.eef_pos)
+        return {root,readout:frame.effects}"""
+    else:
+        raise ValueError("unknown probe mode")
+    source = ("function observe(crops) { return {signal:crops.crop.rgb[0][0][0]} }\n"
+              "function build(frame) {" + body + "}")
+    prefix = f"    s=robo.scene\n    source={source!r}\n"
+    if move:
+        return prefix + """    policy='''function propose() {
+        return {arm:"left",action:"move_to",node:"patch",tip:"eef",substeps:3}
     }'''
+    s.reconstruct(source,{'crop':['head',0,0,1,1]},policy)
+    assert 'patch' in s.components()['nodes']
+    d=s.propose()
+    assert d["selected"]==0 and d["basis"]=="relation" and d["intents"][0]["node"]=="patch"
+    s.perform(d["ticket"])
+    print("filesystem blocked")
+"""
+    return prefix + """\
     policy='''function propose() {
-        return [0,1].map(val=>({arm:"left",action:"set_gripper",steps:1,val}))
+        return [0,1].map(val=>({arm:"left",node:"patch",action:"set_gripper",steps:1,val}))
     }
     function predict(h,a) { return {signal:h.measurements.at(-1).signal} }
     function value(h,p) { return p.signal }'''

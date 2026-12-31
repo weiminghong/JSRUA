@@ -9,7 +9,8 @@ from time import perf_counter
 from jsrua.perception.windows import (
     NAME, calibrated_depth, capture, check_windows, evidence, separating_sites, vector,
 )
-from jsrua.planning.choice import ReviewRule, compare_scenes, number
+from jsrua.planning.choice import ReviewRule, compare_scenes, context, number
+from jsrua.planning.relations import NeedObservation, resolve
 from jsrua.runtime.feedback import History, motion_feedback, repeated_move
 from jsrua.runtime.javascript import javascript
 from jsrua.runtime.receipts import planned_count
@@ -63,18 +64,49 @@ def current_branch(history, candidate, crops, forecast):
                    (*history.records[:-1], dict(row, state=state)))
 
 
-def prediction_error(values, forecast):
-    return {k: (values[k] - v if number(values.get(k)) and number(v) else None)
+def prediction_error(values, forecast, unavailable=()):
+    return {k: (values[k] - v if k not in unavailable and number(values.get(k)) and number(v) else None)
             for k, v in (forecast or {}).items()}
 
 
 def observe(run, crops):
     # The JS worker creates a new context. Never send command, memory or arm state.
-    values = run("observe", crops)
+    output = run("observe", crops)
+    pixels, clipped, values = {}, [], output
+    if type(output) is dict and type(output.get("effects")) is dict:
+        if set(output) - {"effects","pixels","clipped"}:
+            raise ValueError("unknown observer output")
+        values = output["effects"]
+        pixels = output.get("pixels", {})
+        clipped = output.get("clipped", [])
+        if (type(pixels) is not dict or type(clipped) is not list or
+                not set(pixels) <= set(values) or not set(clipped) <= set(values)):
+            raise ValueError("invalid measurement support")
+        for key, spec in pixels.items():
+            if (type(spec) is not list or len(spec)!=2 or spec[0] not in crops
+                    or spec[1] not in ("row","col")):
+                raise ValueError("invalid pixel reference")
+            crop = crops[spec[0]]
+            axis = int(spec[1]=="col")
+            start = crop["rc"][axis]
+            size = len(crop["rgb"][0]) if axis else len(crop["rgb"])
+            if values[key] is not None and not start <= values[key] <= start+size-1:
+                raise ValueError("observation outside crop")
     if (type(values) is not dict or not 1 <= len(values) <= 6 or
             any(not NAME.fullmatch(k) or not (v is None or number(v)) for k,v in values.items())):
         raise ValueError("observe must return 1-6 scalar effects")
-    return values
+    return values, pixels, clipped
+
+
+def prediction_ranges(pixels, current, following):
+    ranges = {}
+    for k,(name,axis) in pixels.items():
+        if name not in following or current[name][0] != following[name][0]:
+            raise ValueError("pixel measurement needs the same camera")
+        i = 1 if axis == "row" else 2
+        start = following[name][i]
+        ranges[k] = [[start,start+following[name][i+2]-1]]
+    return ranges
 
 
 def with_check(history, views):
@@ -107,6 +139,7 @@ class LiveScene:
         self.comparison = None
         self.interrupted = None
         self.recent = []
+        self.look_step = None
 
     def begin(self):
         self.recent.clear()
@@ -138,6 +171,7 @@ class LiveScene:
             if not self.identity or identity[0] != self.identity[0]:
                 self.history, self.nodes, self.incoming = None, {}, None
                 self.forecast = self.origin = self.previous_review = None
+                self.comparison = None
             elif self.origin is not None:
                 self.origin = (self.origin[0], seed, *self.origin[2:])
             self.memory = seed
@@ -164,8 +198,9 @@ class LiveScene:
         kind = "graph" if self.mode == "graph" else "scene"
         self.stage = "source compilation or observe(crops)"
         with javascript(self.source, kind) as run:
-            effects = observe(run, frame["crops"])
+            effects, pixels, clipped = observe(run, frame["crops"])
             frame["effects"] = effects
+            frame["clipped"] = clipped
             self.stage = "build, component fields or readout"
             result = run("build", frame, memory, nodes)
         if self.mode == "snapshot":
@@ -175,7 +210,8 @@ class LiveScene:
         views = evidence(result["nodes"], frame["crops"])
         values = result["readout"]
         public = dict(arms=frame["arms"], nodes=result["nodes"], evidence=views, effects=effects,
-                      interrupted=self.interrupted)
+                      interrupted=self.interrupted, clipped=clipped, pixels=pixels,
+                      pixel_ranges=prediction_ranges(pixels, self.windows, windows))
         record = dict(idx=state.step, state=public, action=incoming)
         past, rows = (), ()
         if self.history:
@@ -185,12 +221,14 @@ class LiveScene:
                 past, rows = self.history.observations[:-1], self.history.records[:-1]
             elif state.step == prev["idx"] + 1 and incoming is not None:
                 past, rows = self.history.observations[-3:], self.history.records[-3:]
-        error = prediction_error(effects, forecast if incoming and past else None)
-        if incoming and past and forecast and (not self.comparison or self.comparison["step"] != state.step):
+        error = prediction_error(effects, forecast if incoming and past else None, clipped)
+        if incoming and past and forecast is not None and (not self.comparison or self.comparison["step"] != state.step):
             before = rows[-1]["state"]["effects"]
             movement = motion_feedback(incoming, rows[-1]["state"]["arms"], frame["arms"])
-            self.comparison = dict(step=state.step, movement=movement, before=before, predicted=forecast, observed=effects,
-                                   error=error, change=prediction_error(effects, before))
+            unavailable = set(clipped).union(rows[-1]["state"]["clipped"])
+            self.comparison = dict(step=state.step, action=incoming, movement=movement,
+                                   before=before, predicted=forecast, observed=effects,
+                                   error=error, change=prediction_error(effects, before, unavailable))
         public["last_transition"] = self.comparison
         public["forecast_error"] = error
         history = History((*past, values), (*rows, record))
@@ -199,13 +237,16 @@ class LiveScene:
         self.log(dict(op="js_build", step=state.step, mode=self.mode, sources=self.identity,
                       elapsed_s=perf_counter()-started,
                       revision=self.revision+1, windows=self.windows, check_camera=self.check_camera, readout=values,
-                      record=record, error=error,
+                      record=record, error=error, next_windows=windows,
                       alternatives=[dict(record=b.records[-1], readout=b.observations[-1])
                                     for b in branches]))
         self.branches, self.checks = (history, *branches), None
         self.origin = origin
         self.history, self.revision = history, self.revision + 1
-        self.windows, self.nodes, self.memory = windows, result["nodes"], result["memory"]
+        self.windows, self.nodes, self.memory = windows, deepcopy(result["nodes"]), result["memory"]
+        for name,local in result.get("localNodes", {}).items():
+            self.nodes[name].pop("matrix")
+            self.nodes[name]["local"] = local
         self.last_error, self.incoming, self.forecast = error, None, None
         self.ready, self.status = True, "ready"
         self.stage = None
@@ -237,14 +278,47 @@ class LiveScene:
             return None, pairs
         return [with_check(h, v) for h, v in zip(self.branches, self.checks)], pairs
 
+    def _pause(self, reason, windows=None):
+        step = self.history.records[-1]["idx"]
+        if windows is not None:
+            check_windows(windows, self.check_camera)
+            if (self.look_step == step or self.source is None or
+                    (self.review.budget is not None and self.queries >= self.review.budget)):
+                reason = "review_required"
+            else:
+                self.look_step = step
+                self.queries += 1
+                self.windows = deepcopy(windows)
+                self._refresh(self._state())
+                reason = "reobserved"
+        self.stage = reason
+        result = dict(abstain=reason, step=step, revision=self.revision)
+        self.log(dict(op="js_pause", attempt=self.attempt, sources=self.identity, **result))
+        return result
+
     def propose(self):
         started = perf_counter()
         self.pending = None
         self._current()
         self.attempt += 1
-        self.stage = "policy functions, distinct candidates or forecast keys in observe"
+        self.stage = "propose must reference a current node, with local offset instead of xyz"
         with javascript(self.policy, "policy") as evaluate:
-            votes, reason = compare_scenes(self.branches, evaluate)
+            alternatives = [dict(readout=h.observations[-1], state=h.records[-1]["state"])
+                            for h in self.branches[1:]]
+            raw = evaluate("propose", context(self.history, "program"), alternatives)
+            if raw is None or raw == []:
+                return self._pause("review_required")
+            if type(raw) is dict and set(raw)=={"look"}:
+                return self._pause("review_required", raw["look"])
+            intents = raw if isinstance(raw,list) else [raw]
+            if not 1 <= len(intents) <= 4:
+                raise ValueError("intent count")
+            try:
+                actions = [resolve(i, self.history.records[-1]["state"]) for i in intents]
+            except NeedObservation as missing:
+                return self._pause(str(missing))
+            self.stage = "invalid forecast keys, scores or duplicate commands"
+            votes, reason = compare_scenes(self.branches, evaluate, candidates=actions)
         initial = [d.selected for d in votes]
         pairs = []
         queried = self.check_camera is not None and (
@@ -265,12 +339,19 @@ class LiveScene:
             elif reason == "disagreement":
                 reason = "indistinguishable"
         decision = votes[0]
+        if reason is None:
+            try:
+                if any(resolve(intents[decision.selected], h.records[-1]["state"]) != decision.action
+                       for h in self.branches[1:]):
+                    reason = "ambiguous_target"
+            except NeedObservation:
+                reason = "ambiguous_target"
         if reason is None and repeated_move(self.recent, decision.action):
             reason = "repeated_move"
         self.stage = reason
         result = dict(**asdict(decision), revision=self.revision, abstain=reason,
                       initial=initial, checks=self.checks if queried else None, separating=pairs,
-                      basis="preference" if decision.preference is not None else "forecast",
+                      intents=intents, basis="relation" if len(intents)==1 else "forecast",
                       alternatives=[asdict(d) for d in votes[1:]])
         finished = perf_counter()
         self.log(dict(op="js_decision", sources=self.identity, attempt=self.attempt,
@@ -278,7 +359,7 @@ class LiveScene:
                       extra_views=self.queries, **result))
         if reason is None:
             ticket = token_hex(16)
-            self.pending = ticket, decision
+            self.pending = ticket, decision, deepcopy(intents[decision.selected]), self.revision
             result["ticket"] = ticket
         return deepcopy(result)
 
@@ -290,6 +371,8 @@ class LiveScene:
             raise ValueError("no current decision")
         decision = pending[1]
         action = decision.action
+        if pending[3] != self.revision or resolve(pending[2], self.history.records[-1]["state"]) != action:
+            raise ValueError("stale relation")
         requested = action.get("steps", action.get("substeps"))
         state = self._state()
         if state.actions_left < requested:
@@ -307,8 +390,9 @@ class LiveScene:
                     and receipt.stop_reason == "completed"
                     and after.take_action_cnt - state.take_action_cnt == planned
                     and not (after.terminated or after.truncated or receipt.terminated or receipt.truncated))
-        if action["action"] == "move_to":
-            complete = complete and receipt.planned and receipt.reached and list(receipt.target_xyz) == action["xyz"]
+        if action["action"] in ("move_to","rotate_wrist"):
+            target = action.get("xyz", list(state.arm(action["arm"]).eef_pos))
+            complete = complete and receipt.planned and receipt.reached and list(receipt.target_xyz) == target
         else:
             complete = complete and receipt.target == action["val"]
         self.log(dict(op="js_receipt", attempt=self.attempt, step=after.step, complete=complete,
@@ -336,7 +420,9 @@ class LiveScene:
                 try:
                     crops = capture(self.robot, after, self.windows)["crops"]
                     with javascript(self.source, "graph" if self.mode == "graph" else "scene") as run:
-                        stopped = observe(run, crops)
+                        stopped, _, clipped = observe(run, crops)
+                        for key in clipped:
+                            stopped[key] = None
                 except Exception:
                     stopped = None
             # Preserve evidence across a program boundary, without appending an

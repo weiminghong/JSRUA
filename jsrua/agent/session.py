@@ -18,7 +18,8 @@ Return {root,readout,memory,windows}. Only root and readout are required.""",
     "graph": """Edit previousNodes or return a flat dictionary, e.g. nodes={part:{xyz:[x,y,z],site:true}}.
 Each named value can be [x,y,z], a detached THREE.Object3D or a plain record
 with xyz OR matrix (16 numbers, world column-major), optional parent, bounds, site.
-Replace the old record to switch between matrix and xyz. No nested trees.
+For a relative transform use {parent:name,local:[x,y,z]} or local matrix array.
+Replace the old record to switch representations. No nested trees.
 Return {nodes,readout,memory,windows}. Only nodes and readout are required.""",
 }
 _BUILD["snapshot"] = _BUILD["program"] + """
@@ -42,6 +43,11 @@ Choose cues that could distinguish the consequences of your alternatives,
 including an observable interaction when motion alone is uninformative.
 Keep genuine no-change predictions. Do not encode a preference in a sensor.
 No arm state, commanded pose, desired goal, stage or memory in observe.
+For pixel coordinates return {effects,pixels,clipped} instead of a flat map.
+pixels maps each image coordinate key to [cropName,"row" or "col"], global
+image coordinates. clipped lists unreliable effect keys. trackPixels(crop,
+accept) calls accept(rgb,depth,localRow,localCol) and returns global row,col,
+count,clipped. projectSite(crop,xyz) returns local row,col,depth,inside or null.
 build receives the result as frame.effects. Name relevant components uniquely
 with stable identifiers. %s
 readout maps short names to numbers or null (unknown). Keep memory small.
@@ -65,21 +71,33 @@ Each disagreeing pair needs a shared site geometrically consistent in one
 interpretation and in measured free space in the other. A foreground surface,
 mixed depth or missing pixels cannot distinguish the pair. No site proves contact.
 
-Define propose(h,alternatives), predict(h,a), value(h,p) in policy. h.measurements is the last
+Define propose(h,alternatives) in policy. h.measurements is the last
 up to four readouts. h.records has aligned {idx,action,state} with arms, nodes
 and evidence plus forecast_error. Each named node has parent, matrix (world column-major), bounds
-(local min/max or null), site. Propose 2-4 distinct alternatives of form
-{action:"move_to",arm,xyz,substeps} (optional quat) or
-{action:"set_gripper",arm,val,steps}, counts 1-50.
-h.effects is the aligned history of observe outputs. predict(h,a) returns
+(local min/max or null), site. Author local frames and relations yourself.
+Return one intent for a geometric goal. It must name a CURRENT node:
+{action:"move_to",arm,node,offset,substeps}, optional quat, limit_m (EEF
+translation cap) and tip ("tcp" default or "eef"). offset is local xyz relative
+to the node, default zero. Never pass world xyz or duplicate world targets.
+solveLocal(initialOffset,radius,cost) minimizes your finite cost(offset) in
+a local box and returns {offset,value}. Check residuals before proceeding.
+Other intents: {action:"set_gripper" or "release",arm,node,val,steps} or
+{action:"rotate_wrist",arm,node,delta_yaw_deg,substeps}. Counts 1-50.
+Optional requires:[effect keys] defaults to all. Missing or clipped required
+measurements block motion. Optional within_m bounds TCP distance to node,
+tolerance_m requires an observed site depth residual within that tolerance.
+For a new crop return {look:windows}. On reobserved, propose again at the same
+step. One reframe per step. Return [] for review without motion.
+For a real comparison return 2-4 intents and define predict and value. No tie
+breaker. A single intent needs neither, and may optionally include prediction.
+h.effects is the aligned history of observe outputs. predict(h,a) sees the
+resolved native command (move_to has world EEF xyz) and returns
 predicted NEXT visual measurements for the same nonempty subset of observe
 keys for every candidate. These are checked after execution by observe.
 Do not copy commands into predictions. value(h,p) scores only the predicted
-effects given the current history. Higher finite utility wins. When all
-forecasts are identical, optional prefer(h,a) can rank the commands directly
-by finite score. This is counted separately. No arbitrary epsilon to break ties.
+effects given the current history. Higher finite utility wins.
 Read h.records.at(-1).state.last_transition (null initially, otherwise
-{step,before,predicted,observed,error,change,movement}). movement contains arm,
+{step,action,before,predicted,observed,error,change,movement}). movement contains arm,
 delta_m (actual EEF displacement) and remaining_m (target minus actual EEF,
 null for gripper). Use measured changes and errors
 to update your proposals and estimates. Distinguish missing evidence from zero.

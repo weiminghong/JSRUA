@@ -2,9 +2,11 @@
 
 JSRUA is a research harness for a single coding agent in PyRUA-Lean Program
 mode with No-VLA. The agent writes a local Three.js scene and a separate
-decision program. Python carries the inline tool call. The host observes,
-compares proposed commands, executes at most one per ticket, and refreshes
-the scene before the next decision. It requires no task-specific training.
+decision program. Python carries the inline tool call. The host resolves
+motion relative to current scene components, compares forecasts when there
+are competing commands, and refreshes the scene after each complete primitive.
+The programmable graph gets the same control and measurement tools.
+It requires no task-specific training.
 
 **Research question.** When a scene admits several interpretations, can the
 agent spend additional perception only on differences that change the next
