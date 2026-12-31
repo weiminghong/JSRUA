@@ -70,6 +70,12 @@ returns a world Vector3 or null at a local pixel. Components are hypotheses.
 For one matched landmark, fitSite([[crop,row,col],...]) fits 2-3 distinct views
 and returns {point,error_px,gap_m,determinant} or null for degenerate rays.
 Verify correspondences and check reprojection errors before using a fit.
+surfaceFrame(crop,row,col,normal,band) measures a connected planar patch at
+a local seed pixel. Supply a world normal [x,y,z] and optical depth tolerance
+in metres. Returns {center,shortAxis,longAxis,spans,count,clipped} or null.
+The first three are world xyz arrays. Spans are visible widths in metres.
+Axes can flip or swap. Occlusion can shrink the patch. Choose which evidence
+and local frames matter for your proposals and check them after motion.
 When several interpretations remain, optionally return alternatives, a list
 of up to two additional builds with the same component IDs and readout keys.
 They describe the current frame and never write memory. Propose one common menu

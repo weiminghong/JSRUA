@@ -92,6 +92,92 @@ function projectSite(crop, xyz) {
     return {row,col,depth,inside:row>=0 && col>=0 && row<crop.depth.length && col<crop.depth[0].length}
 }
 
+// Rectify the connected visible footprint on an author-specified plane.
+// The fit is in two dimensions. No background completion or contact inference.
+function surfaceFrame(crop, row, col, normal, band) {
+    if (!Number.isInteger(row) || !Number.isInteger(col) || !Number.isFinite(band) ||
+        band<=0 || !Array.isArray(normal) || normal.length!==3 || !normal.every(Number.isFinite))
+        return null
+    const seed=unproject(crop,row,col)
+    const n=new THREE.Vector3(...normal).normalize()
+    if (!seed || !n.lengthSq()) return null
+    const u=new THREE.Vector3(Math.abs(n.x)<.9 ? 1:0, Math.abs(n.x)<.9 ? 0:1, 0)
+    u.addScaledVector(n,-n.dot(u)).normalize()
+    const v=n.clone().cross(u)
+    const E=new THREE.Matrix4().set(...crop.E.flat(),0,0,0,1)
+    const K=new THREE.Matrix3().set(...crop.K.flat())
+    const H=new THREE.Matrix3().setFromMatrix4(E)
+    const a=u.clone().applyMatrix3(H), b=v.clone().applyMatrix3(H)
+    const s=seed.clone().applyMatrix4(E)
+    // [metric u, metric v, 1] -> depth * [global column, global row, 1]
+    H.set(a.x,b.x,s.x,a.y,b.y,s.y,a.z,b.z,s.z).premultiply(K)
+    if (Math.abs(H.determinant())<1e-9) return null
+    H.invert()
+    const rows=crop.depth.length, cols=crop.depth[0].length
+    const seen=new Uint8Array(rows*cols), queue=[row*cols+col], points=[]
+    let clipped=false
+    while (queue.length) {
+        const i=queue.pop()
+        if (seen[i]) continue
+        seen[i]=1
+        const r=Math.floor(i/cols), c=i%cols, depth=crop.depth[r][c]
+        if (!(depth>0)) continue
+        const p=new THREE.Vector3(c+crop.rc[1],r+crop.rc[0],1).applyMatrix3(H)
+        if (!(p.z>0) || Math.abs(depth-1/p.z)>band) continue
+        points.push([p.x/p.z,p.y/p.z])
+        if (!r || !c || r===rows-1 || c===cols-1) clipped=true
+        if (r) queue.push(i-cols)
+        if (c) queue.push(i-1)
+        if (r+1<rows) queue.push(i+cols)
+        if (c+1<cols) queue.push(i+1)
+    }
+    if (points.length<3) return null
+    const box=minimumBox(points)
+    if (!box) return null
+    const center=seed.clone().addScaledVector(u,box.x).addScaledVector(v,box.y)
+    const shortAxis=u.clone().multiplyScalar(box.dx).addScaledVector(v,box.dy)
+    return {center:center.toArray(),shortAxis:shortAxis.toArray(),
+            longAxis:n.clone().cross(shortAxis).toArray(),spans:box.spans,
+            count:points.length,clipped}
+}
+
+// A minimum-area enclosing rectangle has a side parallel to a hull edge.
+function minimumBox(points) {
+    function turn(a,b,c) {
+        return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+    }
+    function chain(seq) {
+        const out=[]
+        for (const p of seq) {
+            while (out.length>1 && turn(out[out.length-2],out[out.length-1],p)<=0) out.pop()
+            out.push(p)
+        }
+        out.pop()
+        return out
+    }
+    points.sort((p,q)=>p[0]-q[0] || p[1]-q[1])
+    const hull=chain(points).concat(chain(points.reverse()))
+    if (hull.length<3) return null
+    let best=null
+    for (let i=0;i<hull.length;i++) {
+        const a=hull[i], b=hull[(i+1)%hull.length]
+        const len=Math.hypot(b[0]-a[0],b[1]-a[1])
+        const dx=(b[0]-a[0])/len,dy=(b[1]-a[1])/len
+        let lo=Infinity,hi=-Infinity,bottom=Infinity,top=-Infinity
+        for (const [x,y] of hull) {
+            const u=x*dx+y*dy, v=y*dx-x*dy
+            lo=Math.min(lo,u); hi=Math.max(hi,u)
+            bottom=Math.min(bottom,v); top=Math.max(top,v)
+        }
+        const w=hi-lo,h=top-bottom
+        if (best && w*h>=best.area) continue
+        best={area:w*h, spans:[Math.min(w,h),Math.max(w,h)],
+              dx:w<=h ? dx:-dy,dy:w<=h ? dy:dx,
+              x:((lo+hi)*dx-(bottom+top)*dy)/2,y:((lo+hi)*dy+(bottom+top)*dx)/2}
+    }
+    return best && best.spans[0]>1e-9 ? best:null
+}
+
 // Executed in the disposable JS context. All results are untrusted data.
 function extract(scene, graph) {
     const primary = components(scene, graph)

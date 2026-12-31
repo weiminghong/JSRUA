@@ -60,6 +60,72 @@ class Relations(unittest.TestCase):
         self.addCleanup(p.stop)
         self.enterContext(patch("jsrua.runtime.contrast.javascript", fixture_engine))
 
+    def test_surface_frame_is_a_metric_image_fit(self):
+        source = """
+        function observe(input) {
+            return surfaceFrame(input.crop, 4, 6, input.normal, .001)
+        }
+        function build() {}
+        """
+        with fixture_engine(source, "scene") as run:
+            def fit(depth, normal=(0,0,1)):
+                crop = dict(rc=[11,17], K=[[100,0,23],[0,200,15],[0,0,1]],
+                            E=[[0,-1,0,.1],[1,0,0,-.2],[0,0,1,.3]], depth=depth.tolist())
+                return run("observe", dict(crop=crop, normal=normal))
+            z = np.full((9,13), 1.2)
+            z[2:7,2:11] = 1.
+            z[0,:] = 1.  # disconnected, same plane
+            result = fit(z)
+            self.assertEqual(result["count"],45)
+            self.assertFalse(result["clipped"])
+            np.testing.assert_allclose(result["center"], [.2,.1,.7])
+            np.testing.assert_allclose(result["spans"], [.02,.08])
+            np.testing.assert_allclose(np.abs(result["shortAxis"]),[1,0,0],atol=1e-8)
+            self.assertTrue(fit(np.ones_like(z))["clipped"])
+            self.assertIsNone(fit(z, [0,0,0]))
+            self.assertIsNone(fit(z, [1,0,0]))
+            z[4,6] = 0.
+            self.assertIsNone(fit(z))
+            z[:,:] = 1.2
+            z[4,:] = 1.
+            self.assertIsNone(fit(z))
+            # z_camera + x_camera = 1, world normal (0,-1,1).
+            tilted = 1/(1+(np.arange(13)-6)/100)
+            result = fit(np.tile(tilted,(9,1)), [0,-1,1])
+            self.assertEqual(result["count"],117)
+            self.assertAlmostEqual(np.dot(result["longAxis"],[0,-1,1]),0)
+
+    def test_patch_relocation_changes_control_equally_in_both_modes(self):
+        source = """
+        function observe(crops) {
+            const f=surfaceFrame(crops.view,2,2,[0,0,1],.002)
+            return {x:f.center[0]}
+        }
+        function build(frame) {
+            const root=new THREE.Group()
+            root.name='target'
+            root.position.set(frame.effects.x,0,.8)
+            return {GEOMETRY,readout:frame.effects}
+        }"""
+        policy = """function propose() {
+            return {action:'move_to',arm:'left',node:'target',tip:'eef',substeps:3}
+        }"""
+        for mode, geometry in (("program","root"),("graph","nodes:{target:root.position.toArray()}")):
+            robot=Robot()
+            scene=LiveScene(robot, self.log.append, mode)
+            def depth(camera, *, step):
+                z=np.full((5,5),1.2)
+                z[1:4,1+step:3+step]=1.
+                return z
+            robot.depth=depth
+            scene.reconstruct(source.replace("GEOMETRY",geometry), {"view":["head",0,0,5,5]}, policy)
+            first=scene.propose()
+            self.assertAlmostEqual(first["nominal"]["xyz"][0],-.005)
+            scene.perform(first["ticket"])
+            second=scene.propose()
+            self.assertAlmostEqual(second["nominal"]["xyz"][0],.005)
+            self.assertIn("xyz",second["observation_effect"]["command_fields"])
+
     def test_same_bias_cancels_and_a_reversal_can_double_the_miss(self):
         for mode, source in (("program", BUILD), ("graph", GRAPH)):
             for bias in (.003, -.003):

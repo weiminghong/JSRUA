@@ -16,6 +16,21 @@ selected command, receipt and updated scene. A stopped or partial primitive
 requires feedback review. Do not execute an old ticket or assume a successful
 grasp. The commands target a simulator.
 
+## Visible surface measurements
+
+Both modes expose `surfaceFrame(crop,row,col,normal,band)` inside JS. The
+author chooses a local seed pixel, a world normal and an optical depth
+tolerance in metres. The seed depth sets the plane offset. Four-connected
+pixels that agree with that plane are rectified by an inverse homography.
+A minimum-area rectangle encloses the projected pixel centres. The return
+value contains world arrays `center`, `shortAxis`, `longAxis`, ascending
+`spans` in metres, the pixel count `count` and a crop-edge flag `clipped`.
+Invalid or collinear support gives null. A plane through the camera is
+singular. Near-square patches can swap axes. Axis signs are arbitrary.
+Touching the image boundary, occlusion, disconnected support and a wrong
+normal can all bias the fit. Vary the band or view to check sensitivity.
+This measurement supplies no motion, task label, hidden extent or grasp test.
+
 ## Data entering the scene
 
 - `windows` maps short names to `[camera,row,column,height,width]`. Use head,
