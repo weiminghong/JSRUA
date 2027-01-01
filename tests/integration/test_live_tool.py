@@ -77,6 +77,31 @@ class Backend:
 TEST_POLICY = POLICY.replace("h.measurements.at(-1).delta",
     "(h.records.at(-1).state.interrupted?.stop === 'plan_failed' ? -.01 : h.measurements.at(-1).delta)")
 
+TRACK = """
+function observe(crops) {
+  const col=crops.view.rgb[2].findIndex(p=>p[0]>100)
+  return {effects:{visible:1}, anchors:{
+    bar:{view:"view",rc:[2,col],band:.01,radius_m:.04}}}
+}
+"""
+TRACK_BUILD = TRACK + """function build(){
+    const root = new THREE.Group()
+    root.name="bar"; root.position.z=1
+    return {root,readout:{visible:1}}
+}"""
+TRACK_GRAPH = TRACK + """function build(){
+    return {nodes:{bar:[0,0,1]},readout:{visible:1}}
+}"""
+
+
+def parameters(build):
+    if build in (TRACK_BUILD,TRACK_GRAPH):
+        return {"view":["head",0,0,5,5]}, """function propose() {
+            return {action:"move_to",arm:"left",node:"bar",substeps:3,
+                    approach:{axis:[0,0,1],tolerance_m:.001}}
+        }"""
+    return WINDOWS, TEST_POLICY
+
 
 def cell(build, mode="program"):
     if mode == "base":
@@ -85,9 +110,10 @@ def cell(build, mode="program"):
     print("one move")
 """
     refresh = "        s.reconstruct(source, windows, policy)" if mode == "snapshot" else ""
+    windows, policy = parameters(build)
     return f"""def run(robo):
     s=robo.scene
-    source,windows,policy = {build!r},{WINDOWS!r},{TEST_POLICY!r}
+    source,windows,policy = {build!r},{windows!r},{policy!r}
     s.reconstruct(source, windows, policy)
     for _ in range(2):
         d=s.propose()
@@ -107,14 +133,15 @@ def fixed_transport(source, callbacks, timeout, *, on_compiled):
         dispatch(callbacks, ["robot.move_to", ["left",[.01,0,.8]], {"substeps":3}])
         return "one move\n"
     snapshot = source == cell(BUILD, "snapshot")
-    build = BUILD if snapshot else {cell(BUILD): BUILD, cell(GRAPH): GRAPH}[source]
+    build = BUILD if snapshot else {cell(b): b for b in (BUILD,GRAPH,TRACK_BUILD,TRACK_GRAPH)}[source]
+    windows, policy = parameters(build)
     on_compiled(source.encode())
-    dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, TEST_POLICY], {}])
+    dispatch(callbacks, ["scene.reconstruct", [build, windows, policy], {}])
     for _ in range(2):
         offer = dispatch(callbacks, ["scene.propose", [], {}])
         result = dispatch(callbacks, ["scene.perform", [offer["ticket"]], {}])
         if snapshot:
-            dispatch(callbacks, ["scene.reconstruct", [build, WINDOWS, TEST_POLICY], {}])
+            dispatch(callbacks, ["scene.reconstruct", [build, windows, policy], {}])
         scene = dispatch(callbacks, ["scene.components", [], {}])
         assert scene["status"] == "ready"
         if not result["receipt"]["reached"]:
@@ -161,7 +188,11 @@ class Integrated(unittest.TestCase):
         for mode in ("program", "graph"):
             self.run_case(mode, reject_first=True)
 
-    def run_case(self, mode, blocked=False, path_length=None, miss_first=False, reject_first=False):
+    def test_calibrated_graph_to_native_motion(self):
+        for mode in ("program","graph"):
+            self.run_case(mode, track=True)
+
+    def run_case(self, mode, blocked=False, path_length=None, miss_first=False, reject_first=False, track=False):
         from pyrualean.arms import ArmToolkit
         from pyrualean.robotwin import RobotwinRobot
         backend = Backend()
@@ -199,7 +230,8 @@ class Integrated(unittest.TestCase):
                 stack.enter_context(patch("jsrua.scene.live.javascript", fixture_engine))
             if blocked:
                 stack.enter_context(patch("jsrua.scene.live.javascript", side_effect=RuntimeError))
-            code = cell(GRAPH if mode == "graph" else BUILD, mode)
+            variants = (TRACK_BUILD,TRACK_GRAPH) if track else (BUILD,GRAPH)
+            code = cell(variants[int(mode=="graph")], mode)
             result = tool.execute_tool("run_program", dict(code=code)).result
             if blocked:
                 self.assertEqual(result["status"], "error")
@@ -227,7 +259,12 @@ class Integrated(unittest.TestCase):
             self.assertAlmostEqual(targets[1], -.01, places=14)
             rows = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual([r["step"] for r in rows if r["op"] == "js_build"], [0,1,2])
-            self.assertEqual([r["selected"] for r in rows if r["op"] == "js_decision"], [1,0])
+            self.assertEqual([r["selected"] for r in rows if r["op"] == "js_decision"],
+                             [0,0] if track else [1,0])
+            if track:
+                self.assertEqual(effect["changed_anchors"], ["bar"])
+                self.assertEqual(effect["changed_effects"], [])
+                self.assertEqual([r["action"]["xyz"][2] for r in rows if r["op"]=="js_dispatch"], [.8,.8])
             ledger = [r.to_dict() for r in robot._ledger.records]
             audit = audit_scene_actions(rows, ledger)
             self.assertEqual([r["step"] for r in audit], [0,1])

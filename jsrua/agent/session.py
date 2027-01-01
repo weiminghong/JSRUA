@@ -56,7 +56,19 @@ Choose cues that could distinguish the consequences of your alternatives,
 including an observable interaction when motion alone is uninformative.
 Keep genuine no-change predictions. Do not encode a preference in a sensor.
 No arm state, commanded pose, desired goal, stage or memory in observe.
-For pixel coordinates return {effects,pixels,clipped} instead of a flat map.
+For visually located targets, return {effects,anchors} from observe. Bind
+up to four named nodes to current image measurements. Each anchors[name] is
+{view,rc:[row,col],band,radius_m} or null when lost. Use the crop key and
+local integer pixel, depth tolerance band in metres and maximum association
+distance radius_m from your proposed node origin. A point uses local median
+depth. Add normal:[nx,ny,nz] (unit world normal) ONLY for the center of a
+visible planar patch. This runs surfaceFrame at three tolerances. Keep a
+stable name in build even if lost. frame.anchors[name].xyz is measured or
+null. The host updates that node and its descendants before propose. Missing,
+ambiguous or distant matches block dependent commands. Inspect state.tracking
+for anchors, blocked names and proposed positions before correction.
+Keep offsets local to preserve this correction. Do not bind imagined points.
+For pixel coordinates include pixels and clipped alongside effects.
 pixels maps each image coordinate key to [cropName,"row" or "col"], global
 image coordinates. clipped lists unreliable effect keys. trackPixels(crop,
 accept) calls accept(rgb,depth,localRow,localCol) and returns global row,col,
@@ -101,7 +113,10 @@ Each named node has parent, matrix (world column-major), bounds
 (local min/max or null), site. Author local frames and relations yourself.
 Each intent must name a CURRENT node:
 {action:"move_to",arm,node,offset,substeps}, optional quat, limit_m (EEF
-translation cap) and tip ("tcp" default or "eef"). offset is local xyz relative
+translation cap) and tip ("tcp" default or "eef"). Optional
+approach:{axis:[x,y,z],tolerance_m} defines a local approach line. Outside
+the tolerance the motion only aligns perpendicular to the axis. Recheck the
+observation before pursuing the goal again. offset is local xyz relative
 to the node, default zero. Never pass world xyz or duplicate world targets.
 Specify the desired geometric goal. The resolver uses recent measured EEF
 misses for bounded translation correction. Inspect d["nominal"] for the

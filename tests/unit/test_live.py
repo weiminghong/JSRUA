@@ -182,6 +182,128 @@ class Loop(unittest.TestCase):
     def build(self, source=BUILD, policy=POLICY):
         return self.scene.reconstruct(source, WINDOWS, policy)
 
+    def test_measured_graph_changes_control_in_both_representations(self):
+        observe = """
+        function observe(crops) {
+            const c=crops.view.rgb[2].findIndex(p=>p[0]>100)
+            const target=c<0 ? null : {view:'view',rc:[2,c],band:.01,radius_m:.04}
+            return {effects:{visible:1},anchors:{part:target}}
+        }
+        """
+        variants = dict(
+            program="""function build() {
+                const root=new THREE.Group(), site=new THREE.Group()
+                root.name='part'; root.position.z=1
+                site.name='site'; site.position.x=.003; root.add(site)
+                return {root,readout:{v:1}}
+            }""",
+            graph="""function build() {
+                return {nodes:{part:[0,0,1],site:{parent:'part',local:[.003,0,0]}},readout:{v:1}}
+            }""")
+        policy = """function propose() {
+            return {action:'move_to',node:'site',arm:'left',tip:'eef',substeps:2,
+                    approach:{axis:[0,0,1],tolerance_m:.001}}
+        }"""
+        commands = []
+        for mode, build in variants.items():
+            robot, log = Robot(), []
+            scene = LiveScene(robot, log.append, mode)
+            scene.reconstruct(observe+build, {"view":["head",0,0,5,5]}, policy)
+            first = scene.propose()
+            scene.perform(first["ticket"])
+            second = scene.propose()
+            self.assertEqual(second["observation_effect"]["changed_effects"], [])
+            self.assertEqual(second["observation_effect"]["changed_anchors"], ["part"])
+            self.assertEqual(second["observation_effect"]["command_fields"], ["xyz"])
+            self.assertAlmostEqual(second["observation_effect"]["delta_m"][0], -.02)
+            self.assertAlmostEqual(second["nominal"]["xyz"][0], -.007)
+            self.assertEqual(second["nominal"]["xyz"][2], .8)
+            self.assertEqual(scene.components()["tracking"]["blocked"], [])
+            commands.append(second["nominal"])
+            ledger = [dict(tool="move_to", stateful=True, ok=True, env_steps=2,
+                           kwargs={k:v for k,v in first["nominal"].items() if k!="action"})]
+            self.assertEqual(len(audit_scene_actions(log,ledger)),1)
+            broken = deepcopy(log)
+            item = next(row for row in broken if row["op"]=="js_build")
+            item["record"]["state"]["nodes"]["site"]["matrix"][12] += .01
+            with self.assertRaisesRegex(ValueError, "anchor propagation"):
+                audit_scene_actions(broken,ledger)
+            robot.invalid = True
+            scene.perform(second["ticket"])
+            self.assertEqual(scene.components()["tracking"]["blocked"], ["part","site"])
+            self.assertEqual(scene.propose()["abstain"], "unverified_anchor")
+            with self.assertRaises(ValueError):
+                scene.perform(second["ticket"])
+        self.assertEqual(commands[0],commands[1])
+
+    def test_measurement_cannot_be_fabricated_by_build(self):
+        source = """
+        globalThis.measureAnchors=()=>({part:[.02,0,1]})
+        function observe(crops){
+            return {effects:{v:1},anchors:{part:{view:'view',rc:[1,1],band:.01,radius_m:.05}}}
+        }
+        function build(frame){
+            frame.anchors.part.xyz=[.02,0,1]
+            const root=new THREE.Group();root.name='part';root.position.set(.03,0,1)
+            return {root,readout:{v:1}}
+        }"""
+        data = self.build(source)
+        self.assertEqual(data["nodes"]["part"]["matrix"][12:15], [0.,0.,1.])
+        far = self.build(source.replace("radius_m:.05","radius_m:.01"))
+        self.assertEqual(far["tracking"]["blocked"], ["part"])
+        with self.assertRaisesRegex(ValueError, "anchor fields"):
+            self.build(source.replace("radius_m:", "xyz:[0,0,1],radius_m:"))
+
+    def test_fixed_intent_replay_rechecks_depth_and_labels_interventions(self):
+        from jsrua.runtime.contrast import binding_effect
+        from jsrua.perception.windows import capture
+        source = """
+        function observe(crops){return {effects:{v:1},anchors:{
+            part:{view:'view',rc:[1,1],band:.01,radius_m:.05}}}}
+        function build(){
+            const root=new THREE.Group();root.name='part';root.position.set(.03,0,1)
+            return {root,readout:{v:1}}
+        }"""
+        state = self.build(source)
+        intent = dict(action="move_to",node="part",arm="left",tip="eef",substeps=5)
+        crops = capture(self.robot, self.robot.state(), WINDOWS)["crops"]
+        with patch("jsrua.runtime.contrast.javascript", fixture_engine):
+            diff = binding_effect(state,intent,crops)
+            self.assertFalse(diff["intervention"])
+            self.assertTrue(diff["command_changed"])
+            self.assertEqual(diff["raw"]["command"]["xyz"][0], .03)
+            self.assertEqual(diff["corrected"]["command"]["xyz"][0], 0.)
+            crops["view"]["depth"][1][1] = None
+            with self.assertRaisesRegex(ValueError, "recorded anchors"):
+                binding_effect(state,intent,crops)
+            loss = binding_effect(state,intent,crops,intervention={"part":None})
+            self.assertTrue(loss["intervention"])
+            self.assertTrue(loss["permission_changed"])
+            self.assertIsNone(loss["command_changed"])
+        self.assertEqual(self.robot.calls,[])
+
+    def test_planar_binding_rejects_clipping_and_lost_identity(self):
+        source = """
+        function observe(crops) {
+            const spec={view:'view',rc:[2,2],normal:[0,0,1],band:.01,radius_m:.05}
+            return {effects:{v:1},anchors:crops.view.rgb[2][1][0]?{}:{part:spec}}
+        }
+        function build(){return {nodes:{part:[.03,0,1]}, readout:{v:1}}}"""
+        policy = """function propose(){
+            return {action:'move_to',node:'part',arm:'left',tip:'eef',substeps:2,
+                    approach:{axis:[0,0,1],tolerance_m:.001}}
+        }"""
+        scene = LiveScene(self.robot,self.log.append,"graph")
+        args = (source, {"view":["head",0,0,5,5]}, policy)
+        scene.reconstruct(*args)
+        self.assertEqual(scene.propose()["abstain"],"unverified_anchor")
+        self.robot.depth = lambda *a,**kw: np.pad(np.ones((3,3)),1,constant_values=2.)
+        self.assertEqual(scene.reconstruct(*args)["tracking"]["blocked"],[])
+        decision = scene.propose()
+        np.testing.assert_allclose(decision["nominal"]["xyz"],[0,0,1],atol=1e-12)
+        scene.perform(decision["ticket"])
+        self.assertEqual(scene.propose()["abstain"],"unverified_anchor")
+
     def test_motion_changes_before_next_program(self):
         api = capabilities(self.robot)
         self.assertTrue({"scene.propose","scene.perform","scene.reconstruct"} <= api.keys())

@@ -141,6 +141,36 @@ function surfaceFrame(crop, row, col, normal, band) {
             count:points.length,clipped}
 }
 
+// A measurement starts with a correspondence, never a commanded world pose.
+// Called by the host in a fresh context without the authored script.
+function measureAnchors(crops, bindings) {
+    const out = Object.create(null)
+    for (const [name, spec] of Object.entries(bindings)) {
+        out[name] = null
+        if (!spec) continue
+        const {view,rc,normal,band} = spec
+        const crop = crops[view], [r,c] = rc
+        const samples = [[r,c],[r-1,c],[r+1,c],[r,c-1],[r,c+1]]
+        const depths = samples.map(([i,j])=>crop.depth[i]?.[j])
+        if (!depths.every(d=>d>0)) continue
+        if (!normal) {
+            if (Math.max(...depths)-Math.min(...depths)>band) continue
+            const mid = depths.slice().sort((x,y)=>x-y)[2]
+            const xyz = unproject(crop,r,c)
+            const eye = new THREE.Matrix4().set(...crop.E.flat(),0,0,0,1).invert()
+            const origin = new THREE.Vector3().setFromMatrixPosition(eye)
+            out[name] = origin.lerp(xyz,mid/depths[0]).toArray()
+            continue
+        }
+        const fits = [1,0.75,1.25].map(k=>surfaceFrame(crop,r,c,normal,k*band))
+        if (fits.some(f=>!f || f.clipped || f.count<samples.length)) continue
+        const center = new THREE.Vector3(...fits[0].center)
+        if (fits.some(f=>center.distanceTo(new THREE.Vector3(...f.center))>band)) continue
+        out[name] = fits[0].center
+    }
+    return out
+}
+
 // A minimum-area enclosing rectangle has a side parallel to a hull edge.
 function minimumBox(points) {
     function turn(a,b,c) {

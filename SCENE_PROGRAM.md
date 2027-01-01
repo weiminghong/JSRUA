@@ -16,6 +16,59 @@ selected command, receipt and updated scene. A stopped or partial primitive
 requires feedback review. Do not execute an old ticket or assume a successful
 grasp. The commands target a simulator.
 
+## From image evidence to a command
+
+Both scene modes feed the same dynamic graph. The program supplies a Three.js
+tree and the graph condition supplies records. Both supply an observer and a
+policy. Only the constructor differs. Compare them under identical sensor,
+action and model budgets. A comparison of these modes alone cannot establish
+the value of measurement updates, which both modes share.
+
+1. `observe(crops)` returns `{effects,anchors}`. Identify up to four visible
+   landmarks by stable node name. Each value is `{view,rc,band,radius_m}` or
+   null. Use integer crop-local [row,column], an optical depth tolerance in
+   metres and a maximum world-space distance from the proposed node origin.
+2. In a separate JS context the host measures a single local ray with median
+   depth from a five-pixel cross. A depth jump larger than the band invalidates
+   the point. Adding a unit world `normal` instead requests the visible planar
+   center. The fit must remain inside the crop and agree within the band when
+   repeated at 0.75 and 1.25 times the stated tolerance. This is a sensitivity
+   check. The three fits share one observation.
+3. `build` sees `frame.anchors[name].xyz` or a null position. Provide the
+   proposed node and its named descendants even during occlusion. After
+   extraction the host binds the origin to the measured position and shifts
+   all descendants by the same translation. A separately measured descendant
+   gets its own position if its ancestors remain valid. Rotations, scales and
+   bounds still come from the author. No contact state is inferred.
+4. A missing binding, a failed fit or an out-of-radius match blocks the
+   dependent subtree. Unrelated nodes remain available. Names persist for
+   the same source. Changing the source starts a new identity scope. The
+   author is responsible for semantic correspondence. A plausible measurement
+   on a different object can still be wrong.
+5. `propose` sees the corrected graph and `state.tracking`. The resolver
+   converts node-local offsets to current world goals. A move may supply
+   `approach:{axis:[x,y,z],tolerance_m}`. When the controlled point lies
+   outside this line tolerance, the requested translation removes the
+   perpendicular error first. This constraint is evaluated before translation
+   limits and does not certify the swept path. It never commands a second move.
+6. The next observation rebuilds the graph before another ticket is issued.
+   Keep the geometry of an imagined destination separate from a visible
+   landmark. A program without anchors has no automatic measurement correction.
+
+For offline checks, `jsrua.runtime.contrast.binding_effect` keeps the intent,
+robot state and raw graph fixed. Pass the same calibrated crops as the logged
+build. The function verifies that the measured coordinates agree and compares
+the uncorrected and corrected command or reason for stopping. Setting
+`intervention` marks a manual correspondence probe. Never attribute such a
+probe to the original author or score the old trajectory after a divergence.
+The separate live crop comparison reruns the policy and can reveal cases
+where the policy cancels the correction.
+
+The design draws on [DovSG's local scene updates](https://github.com/BJHYZJ/DovSG/blob/master/dovsg/controller.py#L1270-L1302)
+and [ReKep's fresh observations and constraint checks](https://github.com/huangwl18/ReKep/blob/main/main.py#L101-L162).
+Here the update uses local calibrated image regions and runs at primitive
+boundaries. No external mapping, keypoint model or trajectory solver is required.
+
 ## Visible surface measurements
 
 Both modes expose `surfaceFrame(crop,row,col,normal,band)` inside JS. The

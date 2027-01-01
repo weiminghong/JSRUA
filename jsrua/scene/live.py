@@ -12,6 +12,7 @@ from jsrua.perception.windows import (
 )
 from jsrua.planning.choice import ReviewRule, compare_scenes, number, preview_offer, propose_menu
 from jsrua.planning.relations import NeedObservation, resolve
+from jsrua.scene.bindings import bind, measure
 from jsrua.runtime.feedback import History, endpoint_history, motion_feedback, observed_transition, repeated_move
 from jsrua.runtime.javascript import StageRejected, javascript
 from jsrua.runtime.receipts import measured_miss, planned_count, retained_record, same_pose
@@ -56,23 +57,24 @@ def validate(result):
 
 def current_branch(history, candidate, crops):
     """Share the actual past. A competing interpretation cannot append an event."""
-    validate(candidate)
     row = history.records[-1]
     primary = row["state"]["nodes"]
     nodes, values = candidate["nodes"], candidate["readout"]
     if nodes.keys() != primary.keys() or values.keys() != history.observations[-1].keys():
         raise ValueError("competing scenes require aligned identities and readouts")
     state = dict(row["state"], nodes=nodes, evidence=evidence(nodes, crops))
+    if "tracking" in row["state"]:
+        state["tracking"] = candidate["tracking"]
     return History((*history.observations[:-1], values),
                    (*history.records[:-1], dict(row, state=state)))
 
 
-def observe(run, crops):
+def observe(run, crops, known=frozenset()):
     # The JS worker creates a new context. Never send command, memory or arm state.
     output = run("observe", crops)
     pixels, clipped, values = {}, [], output
     if type(output) is dict and type(output.get("effects")) is dict:
-        if set(output) - {"effects","pixels","clipped"}:
+        if set(output) - {"effects","pixels","clipped","anchors"}:
             raise ValueError("unknown observer output")
         values = output["effects"]
         pixels = output.get("pixels", {})
@@ -93,7 +95,8 @@ def observe(run, crops):
     if (type(values) is not dict or not 1 <= len(values) <= 6 or
             any(not NAME.fullmatch(k) or not (v is None or number(v)) for k,v in values.items())):
         raise ValueError("observe must return 1-6 scalar effects")
-    return values, pixels, clipped
+    requested = output.get("anchors", {}) if "effects" in output else {}
+    return values, pixels, clipped, measure(run, crops, requested, known)
 
 
 def prediction_ranges(pixels, current, following):
@@ -125,6 +128,7 @@ class LiveScene:
         self.attempt = 0
         self.pending = self.history = None
         self.memory, self.nodes = None, {}
+        self.anchor_names = frozenset()
         self.ready = False
         self.status = "uninitialized"
         self.last_error = None
@@ -175,6 +179,7 @@ class LiveScene:
                 raise ValueError("invalid seed")
             if not self.identity or identity[0] != self.identity[0]:
                 self.history, self.nodes, self.incoming = None, {}, None
+                self.anchor_names = frozenset()
                 self.forecast = self.origin = self.previous_review = None
                 self.comparison = None
             elif self.origin is not None:
@@ -245,6 +250,7 @@ class LiveScene:
         self.branches, self.checks = (history, *branches), None
         self.origin, self.comparison = origin, transition
         self.history, self.revision = history, self.revision + 1
+        self.anchor_names = frozenset(record["state"].get("tracking", {}).get("anchors", {}))
         self.windows, self.nodes, self.memory = windows, deepcopy(result["nodes"]), result["memory"]
         for name,local in result.get("localNodes", {}).items():
             self.nodes[name].pop("matrix")
@@ -259,9 +265,10 @@ class LiveScene:
         kind = "graph" if self.mode == "graph" else "scene"
         self.stage = "source compilation or observe(crops)"
         with self._evaluate(self.source, kind) as run:
-            effects, pixels, clipped = observe(run, frame["crops"])
+            effects, pixels, clipped, anchors = observe(run, frame["crops"], self.anchor_names)
             frame["effects"] = effects
             frame["clipped"] = clipped
+            frame["anchors"] = anchors
             measurement = dict(arms=frame["arms"], effects=effects, clipped=clipped, pixels=pixels)
             if incoming and rows and predictions and (not transition or transition["step"] != step):
                 transition = observed_transition(step, incoming, predictions, rows[-1]["state"], measurement)
@@ -269,7 +276,10 @@ class LiveScene:
             frame["last_transition"] = transition
             self.stage = "build, component fields or readout"
             result = run("build", frame, memory, nodes)
-        validate(result)
+        for branch in (result, *result["alternatives"]):
+            validate(branch)
+            if anchors:
+                branch["tracking"] = bind(branch["nodes"], anchors)
         windows = check_windows(result.get("windows", layout), self.check_camera)
         views = evidence(result["nodes"], frame["crops"])
         values = result["readout"]
@@ -278,6 +288,8 @@ class LiveScene:
         public = dict(**measurement, nodes=result["nodes"], evidence=views, endpoints=endpoints,
                       interrupted=self.interrupted, last_transition=transition, forecast_error=error,
                       pixel_ranges=prediction_ranges(pixels, layout, windows))
+        if anchors:
+            public["tracking"] = result["tracking"]
         record = dict(idx=step, state=public, action=incoming)
         history = History((*past, values), (*rows, record))
         return history, result, windows
@@ -310,6 +322,12 @@ class LiveScene:
         report = dict(step=decision.step, status="compared", changed_effects=changed,
                       nodes_changed=current["nodes"] != old["nodes"], prior_stop=stop,
                       command_fields=None)
+        if "tracking" in current or "tracking" in old:
+            now = current.get("tracking", {}).get("anchors", {})
+            then = old.get("tracking", {}).get("anchors", {})
+            report["changed_anchors"] = sorted(
+                k for k in now.keys() | then.keys()
+                if now.get(k, {}).get("xyz") != then.get(k, {}).get("xyz"))
         if stop is None:
             a, b = decision.action, vote.action
             report["command_fields"] = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
@@ -540,7 +558,7 @@ class LiveScene:
                 try:
                     frame = capture(self.robot, after, self.windows)
                     with javascript(self.source, "graph" if self.mode == "graph" else "scene") as run:
-                        stopped, _, clipped = observe(run, frame["crops"])
+                        stopped, _, clipped, _ = observe(run, frame["crops"], self.anchor_names)
                         for key in clipped:
                             stopped[key] = None
                 except Exception:

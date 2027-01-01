@@ -228,6 +228,7 @@ def audit_scene_actions(events, ledger):
     A call without a complete transition is reported separately.
     """
     from .feedback import endpoint_history, observed_transition, repeated_move
+    from jsrua.scene.bindings import verify_bindings
     from jsrua.planning.choice import command_echo, exceeds_reference
     from jsrua.planning.relations import NeedObservation, resolve, forecast_issue
     motions = iter(row for row in ledger if row["stateful"])
@@ -276,6 +277,12 @@ def audit_scene_actions(events, ledger):
                 _verify_restart(build, row, held, call, interrupted)
                 held, restarted = None, True
             same_source = build and build["sources"][0] == row["sources"][0]
+            verify_bindings(state)
+            anchors = state.get("tracking", {}).get("anchors", {})
+            if same_source:
+                previous_graph = build["record"]["state"].get("tracking", {})
+                if not previous_graph.get("anchors", {}).keys() <= anchors.keys():
+                    raise ValueError("lost anchor identity")
             if expected is not None and same_source:
                 step, action, predictions = expected
                 if version == 3 and action["action"] == "move_to":
@@ -309,6 +316,9 @@ def audit_scene_actions(events, ledger):
             if version >= 2:
                 for alternate in row["alternatives"]:
                     other = alternate["record"]["state"]
+                    verify_bindings(other)
+                    if other.get("tracking", {}).get("anchors", {}) != anchors:
+                        raise ValueError("alternative changed anchor measurements")
                     if other.get("endpoints") != state.get("endpoints"):
                         raise ValueError("alternative changed endpoint history")
                     if any(other[k] != state[k] for k in ("effects", "pixels", "clipped", "arms",

@@ -94,6 +94,8 @@ def resolve(intent, state, *, compensate=True):
     node = state["nodes"].get(name)
     if node is None:
         raise NeedObservation("missing_node")
+    if name in state.get("tracking", {}).get("blocked", []):
+        raise NeedObservation("unverified_anchor")
     needs = args.pop("requires", list(state["effects"]))
     if (type(needs) is not list or not needs or
             any(type(k) is not str or not NAME.fullmatch(k) for k in needs)):
@@ -133,6 +135,24 @@ def resolve(intent, state, *, compensate=True):
             goal = goal - target_lever
         elif tip != "eef":
             raise ValueError("unknown controlled point")
+        # Enforce an authored approach line in the *current* local frame.
+        # Resolve the lateral error before allowing progress along its axis.
+        approach = args.pop("approach", None)
+        if approach is not None:
+            if type(approach) is not dict or set(approach) != {"axis","tolerance_m"}:
+                raise ValueError("invalid approach")
+            tol = approach["tolerance_m"]
+            axis = matrix[:3,:3] @ vector(approach["axis"], (3,))
+            norm = np.linalg.norm(axis)
+            if not number(tol) or tol <= 0 or not math.isfinite(norm) or norm < 1e-9:
+                raise ValueError("invalid approach line")
+            axis /= norm
+            rotation_delta = target_lever - lever if tip == "tcp" else np.zeros(3)
+            delta = goal + rotation_delta - start
+            lateral = delta - np.dot(delta, axis) * axis
+            if np.linalg.norm(lateral) > tol:
+                goal = start + lateral - rotation_delta
+                compensate = False
         limit = None
         if "limit_m" in args:
             limit = args.pop("limit_m")

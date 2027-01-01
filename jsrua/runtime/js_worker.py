@@ -46,6 +46,9 @@ class Engine:
             if name not in ("propose", "predict", "value"):
                 raise ValueError("stage")
             expr = "policy." + name + "(...input)"
+        elif name == "measure":
+            # Run the pinned sensor implementation without loading author code.
+            expr = "measureAnchors(...input)"
         elif name == "observe":
             expr = "policy.observe(input[0])"
         else:
@@ -55,7 +58,8 @@ class Engine:
         # Global mutations and candidate-dependent caches die between stages.
         ctx = context()
         ctx.eval_bytecode(self.library)
-        ctx.eval_bytecode(self.code)
+        if name != "measure":
+            ctx.eval_bytecode(self.code)
         ctx.set("input", ctx.parse_json(json.dumps(args, allow_nan=False)))
         raw = ctx.eval("JSON.stringify(" + expr + """, (key,x) => {
             if (typeof x === 'number' && !Number.isFinite(x)) throw Error('nonfinite')

@@ -13,6 +13,42 @@ from .javascript import javascript
 from .receipts import audit_scene_actions
 
 
+def binding_effect(state, intent, crops, *, intervention=None):
+    """Recompute one fixed intent. No actor, ticket, future frame or success score.
+
+    With no intervention, supplied crops must reproduce the logged measurements.
+    A manually supplied correspondence is a design probe, not policy evidence.
+    """
+    from jsrua.perception.windows import evidence
+    from jsrua.scene.bindings import bind, measure, proposed_nodes, verify_bindings
+    verify_bindings(state)
+    logged = state.get("tracking", {}).get("anchors", {})
+    specs = {k: v["spec"] for k, v in logged.items()}
+    if intervention is not None:
+        specs.update(intervention)
+    if not specs:
+        raise ValueError("no image bindings to replay")
+    with javascript("function build() {}", "scene") as run:
+        current = measure(run, crops, specs, frozenset())
+    if intervention is None and current != logged:
+        raise ValueError("image does not reproduce recorded anchors")
+
+    def evaluate(anchors):
+        nodes = proposed_nodes(state)
+        graph = bind(nodes, anchors)
+        snapshot = dict(state, nodes=nodes, tracking=graph, evidence=evidence(nodes, crops))
+        try:
+            return dict(command=resolve(intent, snapshot), stop=None)
+        except NeedObservation as exc:
+            return dict(command=None, stop=str(exc))
+
+    raw, corrected = evaluate({}), evaluate(current)
+    a, b = raw["command"], corrected["command"]
+    return dict(intervention=intervention is not None, raw=raw, corrected=corrected,
+                permission_changed=(a is None) != (b is None),
+                command_changed=a != b if a is not None and b is not None else None)
+
+
 def _decision_prefix(events, attempt):
     """Recover the live four-record window, stopping before the chosen dispatch."""
     builds, recent = [], []
@@ -46,6 +82,10 @@ def _stale_scene(history):
     state = dict(current)
     for key in ("nodes", "evidence", "effects", "pixels", "clipped", "pixel_ranges"):
         state[key] = prior[key]
+    if "tracking" in prior:
+        state["tracking"] = prior["tracking"]
+    else:
+        state.pop("tracking", None)
     predictions = [transition["predicted"], *(a["predicted"] for a in transition["alternatives"])]
     updated = observed_transition(row["idx"], row["action"], predictions, prior, state)
     state.update(last_transition=updated, forecast_error=updated["error"])
